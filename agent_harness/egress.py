@@ -242,18 +242,30 @@ class _RequestBody:
         return bytes(out)
 
 
+_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")          # RFC 9110 token: methods and header names
+_VERSION = re.compile(r"HTTP/1\.[01]")
+_CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")             # control characters other than tab
+
+
 def _parse_head(head: bytes) -> tuple[str, str, str, list[tuple[str, str]]]:
+    """Strict: anything a site might split into lines or headers differently from this proxy (bare CR or LF, other
+    control characters, space before a header's colon, folded lines, an odd version) is refused, because what this
+    proxy checks must be exactly what the site reads. The request is forwarded rebuilt from these parsed parts."""
     lines = head.decode("latin-1").split("\r\n")
+    if any(_CONTROL.search(line) for line in lines):
+        raise ValueError("control character in request head")
     parts = lines[0].split(" ")
     if len(parts) != 3:
         raise ValueError("malformed request line")
     method, target, version = parts
+    if not _TOKEN.fullmatch(method) or not target or "\t" in target or not _VERSION.fullmatch(version):
+        raise ValueError("malformed request line")
     headers = []
     for line in lines[1:]:
-        if ":" not in line:
+        name, colon, value = line.partition(":")
+        if not colon or not _TOKEN.fullmatch(name):  # also refuses folded lines (leading space) and "Name :"
             raise ValueError("malformed header")
-        name, value = line.split(":", 1)
-        headers.append((name.strip(), value.strip()))
+        headers.append((name, value.strip(" \t")))
     return method, target, version, headers
 
 

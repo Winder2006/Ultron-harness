@@ -534,3 +534,36 @@ def test_a_refused_websocket_upgrade_does_not_open_a_pass_through(recorded):
         assert out.startswith(b"HTTP/1.1 200") and b"/second" not in received[0]
     finally:
         proxy.close()
+
+
+@pytest.mark.parametrize("head", [
+    "POST {url} HTTP/1.1\r\nHost: site.test\r\nX-A: a\nContent-Length: 50\r\n\r\n",     # bare LF: a second header?
+    "POST {url} HTTP/1.1\r\nHost: site.test\r\nX-A: a\rContent-Length: 50\r\n\r\n",     # bare CR
+    "POST {url} HTTP/1.1\nContent-Length: 50\r\nHost: site.test\r\n\r\n",               # bare LF in the request line
+    "POST {url} HTTP/1.1\r\nHost: site.test\r\nContent-Length : 50\r\n\r\n",            # space before the colon
+    "POST {url} HTTP/1.1\r\nHost: site.test\r\nX-A: a\r\n Content-Length: 50\r\n\r\n",  # folded line
+    "POST {url} HTTP/1.1\r\nHost: site.test\r\nX-A: a\x00b\r\n\r\n",                     # NUL
+    "POST {url} HTTP/1.1\r\nHost: site.test\r\nX@Y: 1\r\n\r\n",                          # not a header name
+    "POST {url} HTTP/1.1x\r\nHost: site.test\r\n\r\n",                                  # odd version
+    "PO\x0bST {url} HTTP/1.1\r\nHost: site.test\r\n\r\n",                                # control char in the method
+    "PO(ST {url} HTTP/1.1\r\nHost: site.test\r\n\r\n",                                   # not a method name
+])
+def test_request_heads_a_site_could_read_differently_are_refused(upstream, head):
+    proxy, _, vetted = make_proxy()
+    try:
+        out = send(proxy, head.replace("{url}", f"http://site.test:{upstream.port}/x"))
+        assert out.startswith(b"HTTP/1.1 400") and upstream.accepted == 0 and vetted == []
+    finally:
+        proxy.close()
+
+
+def test_a_normal_request_is_forwarded_rebuilt_from_its_parsed_parts(recorded):
+    up, received = recorded
+    proxy, _, _ = make_proxy()
+    try:
+        send(proxy, f"POST http://site.test:{up.port}/x HTTP/1.0\r\nHost: site.test\r\nX-Tab:\tv1 v2 \r\n"
+                    "Content-Length: 2\r\n\r\nhi")
+        sent = received[0].decode("latin-1")
+        assert sent.startswith("POST /x HTTP/1.0\r\n") and "X-Tab: v1 v2\r\n" in sent and sent.endswith("\r\n\r\nhi")
+    finally:
+        proxy.close()
