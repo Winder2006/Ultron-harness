@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import time
 
 from ..assessment import (BODY_EXCERPT, AssessmentError, Store, body_digest, endpoint_of, expectation_met,
@@ -18,6 +19,8 @@ DISCOVER_DEFAULT_LINES = 4751
 DISCOVER_EXTRA = 100        # calibration requests and slack on top of the wordlist
 DISCOVER_TIMEOUT = 420
 _SAFE_PREFIX = _re.compile(r"^https?://[A-Za-z0-9.\-]+(:\d+)?(/[A-Za-z0-9._~\-/%]*)?/$")
+# A workspace wordlist's path goes into the ffuf command line: shell-safe characters only (and it's quoted too).
+_SAFE_WORDLIST = _re.compile(r"[A-Za-z0-9._/-]+")
 CLIENT = None
 MAX_COMPARE = 6
 MAX_REPRODUCE = 6
@@ -342,6 +345,9 @@ def _discover(ctx: ToolContext, store: Store, args: dict) -> str:
         wl_path, lines = DISCOVER_DEFAULT, DISCOVER_DEFAULT_LINES
     else:
         from .files import _read_bytes, split_relative
+        if not _SAFE_WORDLIST.fullmatch(wordlist):
+            raise ToolError("wordlist must be 'common' or a workspace file whose path uses only letters, digits and "
+                            "._-/ (rename the file)")
         try:
             parts = split_relative(wordlist)
             got = _read_bytes(ctx, parts)  # workspace only, no symlinks or hard links
@@ -366,7 +372,7 @@ def _discover(ctx: ToolContext, store: Store, args: dict) -> str:
             raise ToolError(f"a sweep with {wordlist} needs about {need} requests, but only {max(left, 0)} are left "
                             "before the verification reserve. Verify the leads you have instead, or use a smaller "
                             "wordlist from the workspace.")
-    cmd = f'ffuf -u "{url}FUZZ" -w "{wl_path}" -ac -mc all -json -s'
+    cmd = f"ffuf -u {shlex.quote(url + 'FUZZ')} -w {shlex.quote(wl_path)} -ac -mc all -json -s"
     if identity != "anonymous":
         cmd += ' -H "Cookie: $ULTRON_COOKIE"'
     r = execute(ctx, cmd, max_requests=need, concurrency=10, timeout=DISCOVER_TIMEOUT,

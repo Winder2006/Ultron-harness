@@ -319,3 +319,218 @@ def test_a_failing_request_policy_refuses(upstream):
         assert out == b"" and upstream.accepted == 0 and "policy check failed" in blocked[0]
     finally:
         proxy.close()
+
+
+# ---- exactly one request per connection: no smuggling past the per-request policy --------------------------------
+# The policy (scope, budgets, credential rules) sees the first request head on a connection. Nothing else may reach
+# the site on that connection: not a request pipelined after it, not one hidden in its body by stripping framing
+# headers, not one sent after an h2c upgrade.
+
+def recorder(received: list, reply: bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", first: bool = False):
+    """Upstream handler: record everything the proxy sends until it goes quiet, then reply (or reply first)."""
+    def handler(c, data):
+        if first:
+            c.sendall(reply)
+        c.settimeout(0.6)
+        got = data
+        try:
+            while True:
+                more = c.recv(65536)
+                if not more:
+                    break
+                got += more
+        except OSError:
+            pass
+        received.append(got)
+        if not first:
+            c.sendall(reply)
+    return handler
+
+
+@pytest.fixture
+def recorded():
+    received: list[bytes] = []
+    u = Upstream(recorder(received))
+    yield u, received
+    u.close()
+
+
+def send(proxy, head: str, later: bytes = b"", pause: float = 0.15, read_first: bool = False) -> bytes:
+    """Send a request (Proxy-Authorization added), then optionally more bytes after a pause; return the reply."""
+    head = head.replace("\r\n\r\n", f"\r\nProxy-Authorization: {auth(proxy)}\r\n\r\n", 1)
+    c = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
+    c.sendall(head.encode("latin-1") if isinstance(head, str) else head)
+    out = b""
+    if read_first:
+        while b"\r\n\r\n" not in out:
+            d = c.recv(65536)
+            if not d:
+                break
+            out += d
+    if later:
+        time.sleep(pause)
+        try:
+            c.sendall(later)
+        except OSError:
+            pass
+    try:
+        while True:
+            d = c.recv(65536)
+            if not d:
+                break
+            out += d
+    except OSError:
+        pass
+    c.close()
+    return out
+
+
+SECOND = b"GET /second HTTP/1.1\r\nHost: site.test\r\n\r\n"
+
+
+@pytest.mark.parametrize("pause", [0.0, 0.15])  # in the same read as the head, or arriving later
+def test_a_request_pipelined_after_the_first_never_reaches_the_site(recorded, pause):
+    up, received = recorded
+    proxy, _, vetted = make_proxy()
+    try:
+        url = f"http://site.test:{up.port}"
+        out = send(proxy, f"POST {url}/first HTTP/1.1\r\nHost: site.test\r\nContent-Length: 5\r\n\r\nhello",
+                   later=SECOND, pause=pause)
+        assert out.startswith(b"HTTP/1.1 200") and len(received) == 1
+        assert received[0].endswith(b"\r\n\r\nhello") and b"/second" not in received[0]
+        out = send(proxy, f"GET {url}/nobody HTTP/1.1\r\nHost: site.test\r\n\r\n", later=SECOND, pause=pause)
+        assert len(received) == 2 and received[1].endswith(b"\r\n\r\n") and b"/second" not in received[1]
+        assert vetted == [f"{url}/first", f"{url}/nobody"]   # each request was checked; nothing else was sent
+    finally:
+        proxy.close()
+
+
+def test_connection_cannot_remove_the_headers_that_frame_the_body(recorded):
+    up, received = recorded
+    proxy, _, _ = make_proxy()
+    try:
+        send(proxy, f"POST http://site.test:{up.port}/x HTTP/1.1\r\nHost: site.test\r\n"
+                    "Connection: content-length, transfer-encoding, x-drop\r\nX-Drop: 1\r\nContent-Length: 5\r\n\r\n"
+                    "hello" + SECOND.decode())
+        sent = received[0].decode("latin-1")
+        assert "Content-Length: 5\r\n" in sent and "X-Drop" not in sent   # other named headers still go
+        assert sent.endswith("\r\n\r\nhello") and "/second" not in sent
+    finally:
+        proxy.close()
+
+
+@pytest.mark.parametrize("framing", [
+    "Content-Length: 5\r\nTransfer-Encoding: chunked",
+    "Content-Length: 5\r\nContent-Length: 6",
+    "Transfer-Encoding: gzip, chunked",
+    "Transfer-Encoding: xchunked",
+    "Content-Length: +5",
+    "Content-Length: 5, 5",
+])
+def test_ambiguous_framing_is_refused_before_anything_is_checked_or_sent(upstream, framing):
+    proxy, blocked, vetted = make_proxy()
+    try:
+        out = send(proxy, f"POST http://site.test:{upstream.port}/x HTTP/1.1\r\nHost: site.test\r\n{framing}\r\n\r\n"
+                          "hello")
+        assert out.startswith(b"HTTP/1.1 400") and upstream.accepted == 0 and vetted == []
+        assert "ambiguous request framing" in blocked[0][1]
+    finally:
+        proxy.close()
+
+
+def test_a_chunked_body_passes_exactly_and_nothing_after_it(recorded):
+    up, received = recorded
+    proxy, _, _ = make_proxy()
+    body = b"5\r\nhello\r\n3;ext=1\r\nabc\r\n0\r\nX-Trailer: 1\r\n\r\n"
+    try:
+        send(proxy, f"POST http://site.test:{up.port}/x HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+             later=body + SECOND)
+        assert received[0].endswith(b"\r\n\r\n" + body)
+        # A chunk longer than its size line says: the extra bytes (a request in disguise) go nowhere.
+        send(proxy, f"POST http://site.test:{up.port}/y HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n\r\n",
+             later=b"5\r\nhello" + SECOND)
+        assert received[1].endswith(b"\r\n\r\n5\r\nhello") and b"/second" not in received[1]
+    finally:
+        proxy.close()
+
+
+def test_request_body_follows_chunks_split_anywhere():
+    from agent_harness.egress import _RequestBody
+    body = b"a\r\n0123456789\r\n2\r\nok\r\n0\r\n\r\n"
+    for size in (1, 2, 3, 7):
+        r = _RequestBody("chunked")
+        stream = body + SECOND
+        passed = b"".join(r.take(stream[i:i + size]) for i in range(0, len(stream), size))
+        assert passed == body and r.done
+    r = _RequestBody(3)
+    assert r.take(b"ab") == b"ab" and r.take(b"cdef") == b"c" and r.done and r.take(b"more") == b""
+    for bad in (b"zz\r\n", b"5\n", b" 5\r\n", b"5" * 5000):
+        r = _RequestBody("chunked")
+        assert r.take(bad + b"hello\r\n0\r\n\r\n") == b"" and r.done   # malformed size line: nothing passes
+
+
+def test_only_websocket_upgrades_switch_to_pass_through():
+    received: list[bytes] = []
+    switching = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n"
+    up = Upstream(recorder(received, reply=switching, first=True))  # a site that would accept h2c
+    proxy, _, _ = make_proxy()
+    try:
+        out = send(proxy, f"GET http://site.test:{up.port}/ HTTP/1.1\r\nHost: site.test\r\n"
+                          "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+                   later=b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\nsmuggled", read_first=True)
+        sent = received[0].decode("latin-1")
+        assert "Upgrade:" not in sent and "HTTP2-Settings" not in sent and "Connection: close" in sent
+        assert "smuggled" not in sent   # even though the site switched protocols, nothing more went to it
+        assert out.startswith(b"HTTP/1.1 101")
+    finally:
+        proxy.close()
+        up.close()
+
+
+def ws_echo(c, data):
+    c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    c.settimeout(2)
+    try:
+        while True:
+            more = c.recv(65536)
+            if not more:
+                break
+            c.sendall(b"echo:" + more)
+    except OSError:
+        pass
+
+
+def test_an_accepted_websocket_upgrade_still_passes_frames_both_ways():
+    up = Upstream(ws_echo)
+    proxy, _, _ = make_proxy()
+    try:
+        c = socket.create_connection(("127.0.0.1", proxy.port), timeout=5)
+        c.sendall(f"GET http://site.test:{up.port}/ws HTTP/1.1\r\nHost: site.test\r\nConnection: Upgrade\r\n"
+                  f"Upgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                  f"Proxy-Authorization: {auth(proxy)}\r\n\r\n".encode())
+        got = b""
+        while b"\r\n\r\n" not in got:
+            got += c.recv(65536)
+        assert got.startswith(b"HTTP/1.1 101")
+        c.sendall(b"\x81\x02hi")
+        while b"echo:" not in got:
+            d = c.recv(65536)
+            if not d:
+                break
+            got += d
+        c.close()
+        assert b"echo:\x81\x02hi" in got and b"Upgrade: websocket" in up.requests[0]
+    finally:
+        proxy.close()
+        up.close()
+
+
+def test_a_refused_websocket_upgrade_does_not_open_a_pass_through(recorded):
+    up, received = recorded   # answers 200: no switch
+    proxy, _, _ = make_proxy()
+    try:
+        out = send(proxy, f"GET http://site.test:{up.port}/ws HTTP/1.1\r\nHost: site.test\r\nConnection: Upgrade\r\n"
+                          "Upgrade: websocket\r\n\r\n", later=SECOND)
+        assert out.startswith(b"HTTP/1.1 200") and b"/second" not in received[0]
+    finally:
+        proxy.close()

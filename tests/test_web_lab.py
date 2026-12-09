@@ -315,6 +315,15 @@ def test_discover_refuses_bad_input(discover_env, lab, args, msg):
     assert not ok and msg in out, out
 
 
+def test_discover_refuses_wordlist_names_that_could_run_commands(discover_env, lab, cfg):
+    # The wordlist's path goes into the ffuf command line: a file name must not be able to add a command to it.
+    for name in ("w$(touch PWNED).txt", "w`touch PWNED`.txt", 'w";touch PWNED;".txt'):
+        (cfg.workspace / name).write_text("export\n")
+        out, ok = discover_env(action="discover", url=lab.url + "/admin/", identity="alice", wordlist=name)
+        assert not ok and "only letters, digits" in out, out
+    assert not (cfg.workspace / "PWNED").exists()
+
+
 def test_discover_refuses_when_the_budget_cannot_fit_the_sweep(discover_env, lab):
     S.active().max_requests = 60                               # discovery share 60% = 36; a common.txt sweep needs ~4,850
     out, ok = discover_env(action="discover", url=lab.url + "/admin/", identity="alice")

@@ -13,7 +13,10 @@ arrives here first. For each one the proxy
 HTTPS and WebSockets arrive as CONNECT host:port tunnels: the destination (host, port, address) is checked, the
 encrypted contents are not inspected. Plain http:// requests arrive with the full URL, which is checked; the request
 is rewritten to origin form with `Connection: close`, and the response head gets `Connection: close` too, so a
-proxy connection never carries a second request to a destination that wasn't checked.
+proxy connection never carries a second request to a destination that wasn't checked. Only that one request goes
+to the site: its body is passed on by its own framing (ambiguous framing is refused; Connection can't remove
+Content-Length or Transfer-Encoding) and anything the client sends after it is dropped. The one exception is a
+WebSocket upgrade the site accepts with 101; any other upgrade (h2c) is stripped.
 
 The proxy listens on 127.0.0.1 only and requires per-session credentials (Proxy-Authorization), so other local
 processes can't use it to get round the guard.
@@ -24,6 +27,7 @@ import base64
 import hmac
 import ipaddress
 import os
+import re
 import secrets
 import select
 import socket
@@ -40,6 +44,9 @@ IDLE_TIMEOUT_S = 300          # a tunnel with no traffic either way for this lon
 MAX_CONNECTIONS = 128
 CHUNK = 64 * 1024
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate", "te"}
+FRAMING = {"content-length", "transfer-encoding"}  # say where a message ends: Connection can never drop them
+LINE_LIMIT = 4096                                    # a chunk-size or trailer line
+_CHUNK_SIZE = re.compile(rb"[0-9A-Fa-f]{1,16}")
 
 Vet = Callable[[str, bool], "tuple[bool, str, str | None]"]  # (url, is_tunnel) -> (ok, why, vetted ip)
 CheckRequest = Callable[[str, str], "tuple[bool, str]"]      # (method, url) -> (ok, why): per-request policy
@@ -114,6 +121,7 @@ class _ResponseHead:
     def __init__(self):
         self.buf = b""
         self.done = False
+        self.switched = False  # the site answered 101 Switching Protocols
 
     def feed(self, data: bytes) -> bytes:
         if self.done:
@@ -135,7 +143,7 @@ class _ResponseHead:
             if 100 <= code < 200:
                 out += head + b"\r\n\r\n"
                 if code == 101:  # protocol switch: from here on it's an opaque stream
-                    self.done = True
+                    self.done = self.switched = True
                 continue
             kept = [l for l in lines if l.split(b":", 1)[0].strip().lower().decode("latin-1") not in HOP_BY_HOP]
             out += b"\r\n".join([status_line, *kept, b"Connection: close"]) + b"\r\n\r\n"
@@ -147,6 +155,91 @@ class _ResponseHead:
     def flush(self) -> bytes:
         rest, self.buf = self.buf, b""
         return rest
+
+
+def _request_framing(headers: list[tuple[str, str]]) -> int | str:
+    """How a request's body ends: its length, or "chunked". ValueError when that's ambiguous (Content-Length with
+    Transfer-Encoding, lengths that differ, a coding other than chunked): the site might then read part of the body
+    as a second request that no policy check saw."""
+    lengths = {v.strip() for k, v in headers if k.lower() == "content-length"}
+    codings = [t.strip().lower() for k, v in headers if k.lower() == "transfer-encoding" for t in v.split(",")]
+    if codings:
+        if lengths or codings != ["chunked"]:
+            raise ValueError("ambiguous request framing")
+        return "chunked"
+    if not lengths:
+        return 0
+    value = lengths.pop()
+    if lengths or not re.fullmatch(r"[0-9]{1,18}", value):
+        raise ValueError("ambiguous request framing")
+    return int(value)
+
+
+class _RequestBody:
+    """Passes on exactly one request's body and nothing after it, so a second request pipelined on the same
+    connection never reaches the site without its own check. Chunked bodies are followed chunk by chunk; anything
+    malformed stops the forwarding. Once the site has accepted a WebSocket upgrade (101) the connection is an opaque
+    stream and passes through."""
+
+    def __init__(self, framing: int | str, upgrade: bool = False):
+        self.upgrade = upgrade
+        self.chunked = framing == "chunked"
+        self.left = 0 if self.chunked else int(framing)  # bytes still to pass: of the body, or of the current chunk
+        self.state = "size" if self.chunked else "data"
+        self.line = b""
+        self.done = not self.chunked and self.left == 0
+
+    def take(self, data: bytes, switched: bool = False) -> bytes:
+        """The part of `data` (the next bytes from the client) that belongs to the request."""
+        if switched and self.upgrade:
+            return data
+        out, i = bytearray(), 0
+        while i < len(data) and not self.done:
+            if self.state == "data":
+                n = min(self.left, len(data) - i)
+                out += data[i:i + n]
+                i += n
+                self.left -= n
+                if not self.left:
+                    if self.chunked:
+                        self.state = "crlf"  # chunk data ends with CRLF
+                    else:
+                        self.done = True
+            elif self.state == "crlf":
+                piece = data[i:i + 2 - len(self.line)]
+                if not b"\r\n"[len(self.line):].startswith(piece):
+                    self.done = True
+                    break
+                out += piece
+                i += len(piece)
+                self.line += piece
+                if self.line == b"\r\n":
+                    self.line, self.state = b"", "size"
+            else:  # "size" or "trailer": whole lines, passed on once they check out
+                end = data.find(b"\n", i)
+                self.line += data[i:] if end < 0 else data[i:end + 1]
+                i = len(data) if end < 0 else end + 1
+                if len(self.line) > LINE_LIMIT:
+                    self.done = True
+                    break
+                if end < 0:
+                    break
+                line, self.line = self.line, b""
+                if not line.endswith(b"\r\n"):
+                    self.done = True
+                    break
+                if self.state == "size":
+                    size = _CHUNK_SIZE.fullmatch(line[:-2].split(b";", 1)[0])
+                    if size is None:
+                        self.done = True
+                        break
+                    out += line
+                    self.left = int(size.group(0), 16)
+                    self.state = "data" if self.left else "trailer"
+                else:
+                    out += line
+                    self.done = line == b"\r\n"
+        return bytes(out)
 
 
 def _parse_head(head: bytes) -> tuple[str, str, str, list[tuple[str, str]]]:
@@ -307,9 +400,9 @@ class EgressProxy:
                 if opened is None:
                     return
                 if isinstance(opened, tuple):  # intercepted: one decrypted request, plain-http style
-                    tls_client, upstream = opened
+                    tls_client, upstream, body = opened
                     try:
-                        self._pump(tls_client, upstream, _ResponseHead())
+                        self._pump(tls_client, upstream, _ResponseHead(), body)
                     finally:
                         self._untrack(tls_client)
                     return
@@ -318,10 +411,11 @@ class EgressProxy:
                     upstream.sendall(rest)
                 self._pump(client, upstream, None)
             else:
-                upstream = self._open_http(client, method, target, version, headers, rest)
-                if upstream is None:
+                opened = self._open_http(client, method, target, version, headers, rest)
+                if opened is None:
                     return
-                self._pump(client, upstream, _ResponseHead())
+                upstream, body = opened
+                self._pump(client, upstream, _ResponseHead(), body)
         except (OSError, ValueError):
             pass
         finally:
@@ -378,7 +472,7 @@ class EgressProxy:
     def _intercepted(self, client: socket.socket, host: str, port: int, shown_host: str):
         """Terminate the client's TLS with this run's CA, read ONE request, and handle it like a plain-http request
         (full URL check, per-request policy, counting), forwarding it over verified TLS to the vetted address.
-        Returns (client TLS socket, upstream TLS socket) or None."""
+        Returns (client TLS socket, upstream TLS socket, request body limit) or None."""
         try:
             context = self.intercept.server_context(host)
         except OSError as e:
@@ -411,8 +505,8 @@ class EgressProxy:
             return None
         default = port == 443
         url = f"https://{shown_host}{'' if default else f':{port}'}{target}"
-        upstream = self._open_http(tls, method, url, version, headers, rest, tls_host=host)
-        return (tls, upstream) if upstream is not None else None
+        opened = self._open_http(tls, method, url, version, headers, rest, tls_host=host)
+        return (tls, *opened) if opened is not None else None
 
     def _open_http(self, client, method, target, version, headers, rest, tls_host: str | None = None):
         try:
@@ -423,6 +517,13 @@ class EgressProxy:
             return None
         if parts.scheme.lower() != ("https" if tls_host else "http") or not parts.hostname:
             self._reply(client, 400, "Only absolute http:// URLs (use CONNECT for https)")
+            return None
+        try:
+            framing = _request_framing(headers)
+        except ValueError:
+            self.refused += 1
+            self.on_block(f"{method} {target}", "ambiguous request framing (Content-Length / Transfer-Encoding)")
+            self._reply(client, 400, "Bad request framing")
             return None
         if self.check_request is not None:
             try:
@@ -437,8 +538,12 @@ class EgressProxy:
         if ip is None:
             return None  # closed with no response: the browser reports a failed request, not a fake site reply
         connection_tokens = {t.strip().lower() for k, v in headers if k.lower() == "connection" for t in v.split(",")}
-        upgrade = "upgrade" in connection_tokens and any(k.lower() == "upgrade" for k, _ in headers)
-        drop = HOP_BY_HOP | (connection_tokens - {"upgrade"}) | {"host"}
+        # Only WebSocket may switch protocols: after a switch bytes pass through unseen, so an h2c (or any other)
+        # upgrade would carry requests that no policy check sees.
+        upgrade = ("upgrade" in connection_tokens
+                   and [v.strip().lower() for k, v in headers if k.lower() == "upgrade"] == ["websocket"])
+        # Connection can name headers to drop, but never the ones that say where the message ends.
+        drop = HOP_BY_HOP | (connection_tokens - FRAMING - {"upgrade"}) | {"host"} | (set() if upgrade else {"upgrade"})
         kept = [(k, v) for k, v in headers if k.lower() not in drop]
         host_hdr = parts.netloc.rsplit("@", 1)[-1]
         path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
@@ -456,11 +561,14 @@ class EgressProxy:
                 self.on_block(target, f"TLS to the site failed: {type(e).__name__}: {str(e)[:120]}")
             self._reply(client, 502, "Bad gateway")
             return None
-        upstream.sendall("\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + rest)
-        return upstream
+        body = _RequestBody(framing, upgrade=upgrade)
+        upstream.sendall("\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + body.take(rest))
+        return upstream, body
 
-    def _pump(self, client: socket.socket, upstream: socket.socket, head: _ResponseHead | None) -> None:
-        """Copy both directions as data arrives until both sides are done (or idle too long)."""
+    def _pump(self, client: socket.socket, upstream: socket.socket, head: _ResponseHead | None,
+              body: _RequestBody | None = None) -> None:
+        """Copy both directions as data arrives until both sides are done (or idle too long). With `body`, only the
+        request's own body goes from the client to the site (see _RequestBody)."""
         client.settimeout(self.idle_timeout)
         upstream.settimeout(self.idle_timeout)
         open_from = {client: True, upstream: True}
@@ -489,5 +597,7 @@ class EgressProxy:
                     continue
                 if s is upstream and head is not None:
                     data = head.feed(data)
+                elif s is client and body is not None:
+                    data = body.take(data, switched=head is not None and head.switched)
                 if data:
                     peer[s].sendall(data)
