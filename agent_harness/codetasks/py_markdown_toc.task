@@ -1,0 +1,136 @@
+name: py_markdown_toc
+split: holdout
+lang: python
+kind: bugfix
+==== prompt
+toc() in mdtools/toc.py gets two things wrong that its docstring promises: lines starting with '#' inside fenced code blocks show up as headings, and repeated headings all get the same anchor instead of the -1, -2 suffixes. Fix both and add tests.
+==== file pyproject.toml
+[project]
+name = "mdtools"
+version = "0.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file mdtools/__init__.py
+==== file mdtools/toc.py
+"""Table of contents for Markdown documents."""
+import re
+
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+
+
+def slugify(title: str) -> str:
+    """GitHub-style anchor: lower case, punctuation removed (except - and _), spaces become -."""
+    return re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+
+
+def toc(markdown: str, max_level: int = 3) -> list[str]:
+    """One line per heading of level <= max_level: two spaces of indent for each level below 1, then
+    "- [Title](#anchor)".
+
+    Lines inside fenced code blocks (opened and closed by ``` or ~~~) are not headings. When several headings in the
+    document have the same anchor, the second gets "-1" appended, the third "-2", and so on, like GitHub; this counts
+    every heading in the document, including ones deeper than max_level."""
+    lines = []
+    for line in markdown.splitlines():
+        m = HEADING.match(line)
+        if not m:
+            continue
+        level, title = len(m.group(1)), m.group(2)
+        if level > max_level:
+            continue
+        lines.append(f"{'  ' * (level - 1)}- [{title}](#{slugify(title)})")
+    return lines
+==== file tests/test_toc.py
+from mdtools.toc import toc
+
+
+def test_simple():
+    assert toc("# A\n## B\n") == ["- [A](#a)", "  - [B](#b)"]
+==== hidden test_hidden_toc.py
+from mdtools.toc import slugify, toc
+
+DOC = """# Guide
+Intro.
+
+## Install
+```bash
+# not a heading
+pip install x
+```
+
+## Usage
+~~~
+## also not a heading
+~~~
+### Options
+## Usage
+#### Too deep
+## Usage
+"""
+
+
+def test_fences_and_duplicates():
+    assert toc(DOC) == [
+        "- [Guide](#guide)",
+        "  - [Install](#install)",
+        "  - [Usage](#usage)",
+        "    - [Options](#options)",
+        "  - [Usage](#usage-1)",
+        "  - [Usage](#usage-2)",
+    ]
+
+
+def test_max_level():
+    assert toc(DOC, max_level=1) == ["- [Guide](#guide)"]
+    assert "      - [Too deep](#too-deep)" in toc(DOC, max_level=4)
+
+
+def test_duplicates_count_headings_deeper_than_max_level():
+    assert toc("# A\n#### A\n# A\n", max_level=1) == ["- [A](#a)", "- [A](#a-2)"]
+
+
+def test_slugify():
+    assert slugify("Hello, World!") == "hello-world"
+    assert slugify("API v2 (beta)") == "api-v2-beta"
+==== solution mdtools/toc.py
+"""Table of contents for Markdown documents."""
+import re
+
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+
+
+def slugify(title: str) -> str:
+    """GitHub-style anchor: lower case, punctuation removed (except - and _), spaces become -."""
+    return re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+
+
+def toc(markdown: str, max_level: int = 3) -> list[str]:
+    """One line per heading of level <= max_level: two spaces of indent for each level below 1, then
+    "- [Title](#anchor)".
+
+    Lines inside fenced code blocks (opened and closed by ``` or ~~~) are not headings. When several headings in the
+    document have the same anchor, the second gets "-1" appended, the third "-2", and so on, like GitHub; this counts
+    every heading in the document, including ones deeper than max_level."""
+    lines, seen, fence = [], {}, None
+    for line in markdown.splitlines():
+        stripped = line.lstrip()
+        if fence is None and stripped[:3] in ("```", "~~~"):
+            fence = stripped[:3]
+            continue
+        if fence is not None:
+            if stripped.startswith(fence):
+                fence = None
+            continue
+        m = HEADING.match(line)
+        if not m:
+            continue
+        level, title = len(m.group(1)), m.group(2)
+        anchor = slugify(title)
+        n = seen.get(anchor, 0)
+        seen[anchor] = n + 1
+        if n:
+            anchor = f"{anchor}-{n}"
+        if level <= max_level:
+            lines.append(f"{'  ' * (level - 1)}- [{title}](#{anchor})")
+    return lines

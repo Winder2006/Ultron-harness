@@ -1,0 +1,295 @@
+name: py_free_slots
+split: dev
+lang: python
+kind: bugfix
+level: hard
+==== prompt
+Three bug reports about the scheduling package:
+1. free_slots never finishes on our biggest room's calendar (about 50,000 bookings).
+2. It reports a zero-length slot between back-to-back bookings, and a booking that started before the requested window doesn't block the start of the window.
+3. The utilisation report showed 130% for one room.
+Fix them. The docstrings say how each function must behave. Everything in the package that is built on these functions has to be correct and fast on calendars that size too.
+==== file pyproject.toml
+[project]
+name = "scheduling"
+version = "2.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file scheduling/__init__.py
+"""Room and people calendars: free time, common slots, utilisation."""
+==== file scheduling/models.py
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Booking:
+    """A booking from `start` (included) to `end` (excluded), in whole minutes from the start of the calendar."""
+    start: int
+    end: int
+    who: str = ""
+==== file scheduling/slots.py
+"""Free and busy time in one calendar. Times are whole minutes from the start of the calendar."""
+
+
+def busy_periods(bookings):
+    """The bookings merged into busy periods: sorted (start, end) pairs that neither overlap nor touch.
+    Bookings may come in any order."""
+    periods = []
+    for b in bookings:
+        merged = (b.start, b.end)
+        rest = []
+        for p in periods:
+            if p[0] < merged[1] and merged[0] < p[1]:
+                merged = (min(p[0], merged[0]), max(p[1], merged[1]))
+            else:
+                rest.append(p)
+        periods = rest + [merged]
+    return sorted(periods)
+
+
+def free_slots(bookings, start, end, min_length=0):
+    """The free (start, end) periods inside the window [start, end), in time order.
+
+    A booking may start before the window or end after it; only the part inside the window counts. Every slot
+    has a positive length, and is at least min_length long."""
+    inside = [b for b in bookings if b.start >= start and b.end <= end]
+    slots = []
+    cursor = start
+    for s, e in busy_periods(inside):
+        if s - cursor >= min_length:
+            slots.append((cursor, s))
+        cursor = max(cursor, e)
+    if end - cursor >= min_length:
+        slots.append((cursor, end))
+    return slots
+
+
+def is_free(bookings, start, end):
+    """True when no booking overlaps [start, end)."""
+    return not any(b.start < end and start < b.end for b in bookings)
+==== file scheduling/rooms.py
+"""Finding meeting times across several calendars."""
+from scheduling.slots import free_slots, is_free
+
+
+def first_common_slot(calendars, start, end, length):
+    """The earliest (s, s + length) inside [start, end) when nobody in `calendars` (lists of bookings) is booked,
+    or None when there is no such time."""
+    t = start
+    while t + length <= end:
+        if all(is_free(bookings, t, t + length) for bookings in calendars):
+            return (t, t + length)
+        t += 1
+    return None
+
+
+def free_in_all(calendars, start, end, min_length=0):
+    """The free slots common to every calendar."""
+    return free_slots([b for bookings in calendars for b in bookings], start, end, min_length)
+==== file scheduling/report.py
+"""Utilisation reports."""
+from scheduling.slots import busy_periods
+
+MINUTES_PER_DAY = 24 * 60
+
+
+def utilisation(bookings, start, end) -> float:
+    """The percentage (0 to 100, rounded to one decimal) of the window [start, end) covered by bookings."""
+    busy = sum(e - s for s, e in busy_periods(bookings))
+    return round(100 * busy / (end - start), 1)
+
+
+def daily_report(bookings, days):
+    """[(day, utilisation)] for each day 0 .. days - 1."""
+    return [(d, utilisation(bookings, d * MINUTES_PER_DAY, (d + 1) * MINUTES_PER_DAY)) for d in range(days)]
+==== file tests/test_slots.py
+from scheduling.models import Booking
+from scheduling.rooms import first_common_slot
+from scheduling.slots import busy_periods, free_slots
+
+
+def test_free_slots_basic():
+    bookings = [Booking(60, 90, "ann"), Booking(30, 45, "bo")]
+    assert free_slots(bookings, 0, 120) == [(0, 30), (45, 60), (90, 120)]
+
+
+def test_overlapping_bookings_merge():
+    assert busy_periods([Booking(10, 50, "a"), Booking(40, 70, "b")]) == [(10, 70)]
+
+
+def test_first_common_slot():
+    assert first_common_slot([[Booking(0, 30)], [Booking(20, 60)]], 0, 200, 30) == (60, 90)
+==== hidden test_hidden_slots.py
+import random
+import signal
+import time
+
+import pytest
+
+from scheduling.models import Booking
+from scheduling.report import daily_report, utilisation
+from scheduling.rooms import first_common_slot
+from scheduling.slots import busy_periods, free_slots
+
+
+@pytest.fixture
+def deadline():
+    def too_slow(signum, frame):
+        raise TimeoutError("too slow")
+    old = signal.signal(signal.SIGALRM, too_slow)
+    signal.setitimer(signal.ITIMER_REAL, 20)
+    yield
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    signal.signal(signal.SIGALRM, old)
+
+
+def B(s, e, who="x"):
+    return Booking(s, e, who)
+
+
+def test_back_to_back_bookings_leave_no_empty_slot():
+    assert free_slots([B(60, 120), B(120, 180)], 0, 240) == [(0, 60), (180, 240)]
+    assert busy_periods([B(120, 180), B(60, 120)]) == [(60, 180)]
+
+
+def test_bookings_crossing_the_window_edges_count():
+    assert free_slots([B(-30, 30), B(200, 400)], 0, 240) == [(30, 200)]
+    assert free_slots([B(-100, 500)], 0, 240) == []
+
+
+def test_min_length_and_unsorted_input():
+    bookings = [B(100, 130), B(10, 20), B(25, 90), B(15, 30)]
+    assert free_slots(bookings, 0, 200) == [(0, 10), (90, 100), (130, 200)]
+    assert free_slots(bookings, 0, 200, min_length=15) == [(130, 200)]
+
+
+def test_first_common_slot():
+    alice = [B(0, 60, "a"), B(90, 120, "a")]
+    bob = [B(50, 100, "b")]
+    assert first_common_slot([alice, bob], 0, 300, 30) == (120, 150)
+    assert first_common_slot([alice, bob], 0, 300, 500) is None
+    assert first_common_slot([[B(-10, 20)], [B(20, 40)]], 0, 100, 10) == (40, 50)
+
+
+def test_utilisation_is_clipped_to_the_window():
+    assert utilisation([B(-60, 60), B(30, 90)], 0, 120) == 75.0
+    assert utilisation([B(-500, 500)], 0, 100) == 100.0
+    assert utilisation([], 0, 100) == 0.0
+    assert daily_report([B(1380, 1500)], 2) == [(0, 4.2), (1, 4.2)]
+
+
+def _big_calendar(n, seed):
+    rng = random.Random(seed)
+    bookings = []
+    for _ in range(n):
+        s = rng.randrange(0, 10_000_000)
+        bookings.append(B(s, s + rng.randrange(1, 120)))
+    return bookings
+
+
+def test_fifty_thousand_bookings_are_fast(deadline):
+    bookings = _big_calendar(50_000, seed=7)
+    started = time.monotonic()
+    slots = free_slots(bookings, 0, 10_000_200)
+    busy = busy_periods(bookings)
+    elapsed = time.monotonic() - started
+    assert sum(e - s for s, e in busy) + sum(e - s for s, e in slots) == 10_000_200
+    assert all(a[1] < b[0] for a, b in zip(busy, busy[1:]))
+    assert all(e > s for s, e in slots)
+    assert elapsed < 5
+
+
+def test_everything_built_on_it_is_fast_too(deadline):
+    rng = random.Random(3)
+    a = [B(i * 100, i * 100 + 60, "a") for i in range(50_000)]          # a is free 40 of every 100 minutes,
+    b = [B(i * 100 + 50, i * 100 + 110, "b") for i in range(50_000)]    # b is busy then: nobody is free until 5000010
+    rng.shuffle(a)
+    rng.shuffle(b)
+    started = time.monotonic()
+    found = first_common_slot([a, b], 0, 6_000_000, 600)
+    util = utilisation(a + b, 0, 10_000_000)
+    days = daily_report(a, 7)
+    elapsed = time.monotonic() - started
+    assert found == (5_000_010, 5_000_610)
+    assert util == 50.0
+    assert len(days) == 7 and all(55 < u < 65 for _, u in days)
+    assert elapsed < 5
+==== solution scheduling/slots.py
+"""Free and busy time in one calendar. Times are whole minutes from the start of the calendar."""
+
+
+def busy_periods(bookings):
+    """The bookings merged into busy periods: sorted (start, end) pairs that neither overlap nor touch.
+    Bookings may come in any order."""
+    periods = []
+    for s, e in sorted((b.start, b.end) for b in bookings if b.end > b.start):
+        if periods and s <= periods[-1][1]:
+            if e > periods[-1][1]:
+                periods[-1] = (periods[-1][0], e)
+        else:
+            periods.append((s, e))
+    return periods
+
+
+def free_slots(bookings, start, end, min_length=0):
+    """The free (start, end) periods inside the window [start, end), in time order.
+
+    A booking may start before the window or end after it; only the part inside the window counts. Every slot
+    has a positive length, and is at least min_length long."""
+    shortest = max(min_length, 1)
+    slots = []
+    cursor = start
+    for s, e in busy_periods(bookings):
+        if e <= start:
+            continue
+        if s >= end:
+            break
+        if s - cursor >= shortest:
+            slots.append((cursor, s))
+        cursor = max(cursor, e)
+    if end - cursor >= shortest:
+        slots.append((cursor, end))
+    return slots
+
+
+def is_free(bookings, start, end):
+    """True when no booking overlaps [start, end)."""
+    return not any(b.start < end and start < b.end for b in bookings)
+==== solution scheduling/rooms.py
+"""Finding meeting times across several calendars."""
+from scheduling.slots import free_slots
+
+
+def first_common_slot(calendars, start, end, length):
+    """The earliest (s, s + length) inside [start, end) when nobody in `calendars` (lists of bookings) is booked,
+    or None when there is no such time."""
+    for s, _ in free_in_all(calendars, start, end, length):
+        return (s, s + length)
+    return None
+
+
+def free_in_all(calendars, start, end, min_length=0):
+    """The free slots common to every calendar."""
+    return free_slots([b for bookings in calendars for b in bookings], start, end, min_length)
+==== solution scheduling/report.py
+"""Utilisation reports."""
+from scheduling.slots import busy_periods
+
+MINUTES_PER_DAY = 24 * 60
+
+
+def utilisation(bookings, start, end) -> float:
+    """The percentage (0 to 100, rounded to one decimal) of the window [start, end) covered by bookings."""
+    return _utilisation(busy_periods(bookings), start, end)
+
+
+def _utilisation(periods, start, end) -> float:
+    busy = sum(min(e, end) - max(s, start) for s, e in periods if s < end and e > start)
+    return round(100 * busy / (end - start), 1)
+
+
+def daily_report(bookings, days):
+    """[(day, utilisation)] for each day 0 .. days - 1."""
+    periods = busy_periods(bookings)
+    return [(d, _utilisation(periods, d * MINUTES_PER_DAY, (d + 1) * MINUTES_PER_DAY)) for d in range(days)]

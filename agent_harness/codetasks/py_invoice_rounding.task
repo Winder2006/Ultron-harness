@@ -1,0 +1,485 @@
+name: py_invoice_rounding
+split: dev
+lang: python
+kind: bugfix
+level: hard
+==== prompt
+Customers report problems with our invoices: the total is sometimes a cent off from the sum of the lines in the CSV export, a line priced 0.125 comes out as 0.12 instead of 0.13, and a fixed discount larger than a line's amount made one invoice negative. docs/billing.md has the rules every invoice must follow. Fix the billing package so it follows them. Keep the public API (Line, Invoice, to_csv, format_amount and the CLI) the same.
+==== file pyproject.toml
+[project]
+name = "billing"
+version = "0.3.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file docs/billing.md
+# Billing rules
+
+Every invoice must follow these rules. The tests in tests/ only cover a few of them.
+
+1. Amounts are exact decimals (decimal.Decimal), never binary floats. Prices and quantities may be given as
+   strings ("19.99", "1.5"), ints or Decimals, and a price may have more than two decimals ("0.125").
+   Invoice JSON files may give prices as JSON numbers; a number means its decimal text (1.005 is 1.005).
+2. Line net: quantity x unit price, minus the line's discount, rounded to cents.
+   - A discount "15%" takes that percentage off; a discount "5.00" takes a fixed amount off.
+   - A discount never makes the net negative: a fixed discount larger than the amount gives 0.00.
+3. Line tax: the line net (already rounded) x the line's tax rate, rounded to cents.
+4. Line total: line net + line tax.
+5. Invoice subtotal = the sum of the line nets, tax total = the sum of the line taxes, total = subtotal + tax
+   total. So the total always equals the sum of the line totals.
+6. Rounding is always half up (0.125 -> 0.13, 2.675 -> 2.68), never banker's rounding, and it applies wherever an
+   amount is rounded or formatted.
+7. Line.net, Line.tax_amount, Line.total, Invoice.subtotal, Invoice.tax_total and Invoice.total are Decimals with
+   exactly two decimal places (Decimal("0.30"), not Decimal("0.3")), also for an invoice with no lines.
+8. format_amount(amount) gives exactly two decimals and no thousands separator: Decimal("1234.5") -> "1234.50".
+9. The CSV export is standard CSV as Python's csv module writes it (a description with a comma, a quote or a
+   newline is quoted), with "\n" line endings. Columns: description, quantity, unit_price, net, tax, total. The
+   last row is TOTAL, two empty fields, then the invoice's subtotal, tax total and total.
+10. `billing total FILE` prints `NUMBER: TOTAL`, with the total formatted by format_amount.
+==== file billing/__init__.py
+"""Invoices with lines, discounts and tax. See docs/billing.md."""
+from billing.export import to_csv
+from billing.invoice import Invoice, Line
+from billing.money import format_amount
+
+__all__ = ["Invoice", "Line", "format_amount", "to_csv"]
+==== file billing/money.py
+"""Money helpers. See docs/billing.md for the rules."""
+
+
+def to_amount(value):
+    """A price, quantity or amount given as a string, int or number."""
+    return float(value)
+
+
+def round_cents(amount):
+    """Round an amount to whole cents."""
+    return round(amount, 2)
+
+
+def format_amount(amount) -> str:
+    """'1234.50': two decimals, no thousands separator."""
+    return f"{amount:.2f}"
+==== file billing/tax.py
+"""Tax rates by name."""
+from billing.money import to_amount
+
+TAX_RATES = {"standard": "0.20", "reduced": "0.05", "zero": "0"}
+
+
+def rate(name: str):
+    try:
+        return to_amount(TAX_RATES[name])
+    except KeyError:
+        raise ValueError(f"unknown tax rate {name!r}; known: {', '.join(TAX_RATES)}") from None
+
+
+def tax_for(net, name: str):
+    """The tax on a line's net amount."""
+    return net * rate(name)
+==== file billing/discounts.py
+"""Line discounts: "15%" takes a percentage off, "5.00" a fixed amount."""
+from billing.money import to_amount
+
+
+def apply_discount(amount, discount):
+    """`amount` after the discount (None or "" means no discount)."""
+    if discount is None or str(discount).strip() == "":
+        return amount
+    text = str(discount).strip()
+    if text.endswith("%"):
+        return amount * (1 - to_amount(text[:-1]) / 100)
+    return amount - to_amount(text)
+==== file billing/invoice.py
+"""Invoices made of lines. See docs/billing.md."""
+from dataclasses import dataclass, field
+
+from billing.discounts import apply_discount
+from billing.money import round_cents, to_amount
+from billing.tax import tax_for
+
+
+@dataclass
+class Line:
+    description: str
+    quantity: object
+    unit_price: object
+    tax: str = "standard"        # a name from billing.tax.TAX_RATES
+    discount: object = None      # "15%", "5.00" or None
+
+    @property
+    def net(self):
+        gross = to_amount(self.quantity) * to_amount(self.unit_price)
+        return apply_discount(gross, self.discount)
+
+    @property
+    def tax_amount(self):
+        return tax_for(self.net, self.tax)
+
+    @property
+    def total(self):
+        return round_cents(self.net + self.tax_amount)
+
+
+@dataclass
+class Invoice:
+    number: str
+    customer: str
+    lines: list = field(default_factory=list)
+
+    def add(self, *args, **kwargs) -> Line:
+        """Add a Line (same arguments as Line) and return it."""
+        line = Line(*args, **kwargs)
+        self.lines.append(line)
+        return line
+
+    @property
+    def subtotal(self):
+        return round_cents(sum(line.net for line in self.lines))
+
+    @property
+    def tax_total(self):
+        return round_cents(sum(line.tax_amount for line in self.lines))
+
+    @property
+    def total(self):
+        return round_cents(sum(line.net + line.tax_amount for line in self.lines))
+==== file billing/export.py
+"""CSV export of an invoice."""
+from billing.money import format_amount
+
+HEADER = ["description", "quantity", "unit_price", "net", "tax", "total"]
+
+
+def to_csv(invoice) -> str:
+    rows = [",".join(HEADER)]
+    for line in invoice.lines:
+        rows.append(",".join([line.description, str(line.quantity), str(line.unit_price),
+                              format_amount(line.net), format_amount(line.tax_amount), format_amount(line.total)]))
+    rows.append(",".join(["TOTAL", "", "", format_amount(invoice.subtotal), format_amount(invoice.tax_total),
+                          format_amount(invoice.total)]))
+    return "\n".join(rows) + "\n"
+==== file billing/cli.py
+"""billing total FILE | billing csv FILE: read an invoice from JSON and print its total or its CSV export."""
+import json
+import sys
+
+from billing.export import to_csv
+from billing.invoice import Invoice
+
+
+def load(path) -> Invoice:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    invoice = Invoice(data["number"], data["customer"])
+    for item in data["lines"]:
+        invoice.add(item["description"], item.get("quantity", 1), item["unit_price"], item.get("tax", "standard"),
+                    item.get("discount"))
+    return invoice
+
+
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 2 or args[0] not in ("total", "csv"):
+        print("usage: billing (total|csv) FILE", file=sys.stderr)
+        return 2
+    invoice = load(args[1])
+    if args[0] == "csv":
+        sys.stdout.write(to_csv(invoice))
+    else:
+        print(f"{invoice.number}: {invoice.total}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+==== file tests/test_invoice.py
+from billing.invoice import Invoice, Line
+
+
+def test_simple_invoice():
+    inv = Invoice("A-1", "Acme")
+    inv.add("Widget", 2, "10.00")
+    assert float(inv.subtotal) == 20.0 and float(inv.total) == 24.0
+
+
+def test_reduced_rate():
+    assert float(Line("Book", 1, "10.00", tax="reduced").total) == 10.5
+==== hidden test_hidden_billing.py
+import csv
+import io
+import json
+from decimal import Decimal
+
+from billing.export import to_csv
+from billing.invoice import Invoice, Line
+from billing.money import format_amount
+
+
+def D(text):
+    return Decimal(text)
+
+
+def test_half_up_rounding_not_bankers_or_float():
+    assert Line("a", 1, "0.125", tax="zero").net == D("0.13")
+    assert Line("b", 1, "2.675", tax="zero").net == D("2.68")
+    assert Line("c", 1, "1.005", tax="zero").net == D("1.01")
+
+
+def test_amounts_are_decimals_with_two_places():
+    line = Line("a", 3, "0.10", tax="zero")
+    for value in (line.net, line.tax_amount, line.total):
+        assert isinstance(value, Decimal) and value.as_tuple().exponent == -2
+    assert str(line.net) == "0.30"
+    inv = Invoice("A-1", "Acme")
+    inv.add("a", 1, "5")
+    assert (str(inv.subtotal), str(inv.tax_total), str(inv.total)) == ("5.00", "1.00", "6.00")
+    assert str(Invoice("A-2", "Empty").total) == "0.00"
+
+
+def test_tax_is_on_the_rounded_net():
+    line = Line("a", 1, "0.125")
+    assert (line.net, line.tax_amount, line.total) == (D("0.13"), D("0.03"), D("0.16"))
+
+
+def test_percentage_and_fixed_discounts():
+    line = Line("w", 3, "19.99", discount="15%")
+    assert (line.net, line.tax_amount, line.total) == (D("50.97"), D("10.19"), D("61.16"))
+    assert Line("x", 2, "4.50", tax="zero", discount="1.25").net == D("7.75")
+
+
+def test_a_fixed_discount_never_makes_a_line_negative():
+    line = Line("x", 1, "5.00", discount="7.50")
+    assert (line.net, line.tax_amount, line.total) == (D("0.00"), D("0.00"), D("0.00"))
+
+
+def test_decimal_quantities():
+    assert Line("consulting", "1.5", "80.00", tax="reduced").total == D("126.00")
+
+
+def _many_lines():
+    inv = Invoice("B-7", "Big Co")
+    for i in range(30):
+        inv.add(f"item {i}", 1 + i % 3, f"{i}.335", tax=("standard", "reduced", "zero")[i % 3],
+                discount=("5%", None, "0.10")[i % 3])
+    return inv
+
+
+def test_the_total_is_always_the_sum_of_the_lines():
+    inv = _many_lines()
+    assert inv.subtotal == sum(line.net for line in inv.lines)
+    assert inv.tax_total == sum(line.tax_amount for line in inv.lines)
+    assert inv.total == sum(line.total for line in inv.lines) == inv.subtotal + inv.tax_total
+
+
+def test_csv_rows_add_up_to_the_total_row():
+    inv = _many_lines()
+    rows = list(csv.reader(io.StringIO(to_csv(inv))))
+    header, lines, total = rows[0], rows[1:-1], rows[-1]
+    assert header == ["description", "quantity", "unit_price", "net", "tax", "total"]
+    assert len(lines) == 30 and total[:3] == ["TOTAL", "", ""]
+    for col in (3, 4, 5):
+        assert sum(D(r[col]) for r in lines) == D(total[col])
+        assert all(len(r[col].split(".")[1]) == 2 for r in lines + [total])
+    assert total[5] == format_amount(inv.total)
+
+
+def test_csv_quotes_descriptions_and_uses_newlines():
+    inv = Invoice("C-1", "Acme")
+    inv.add('Bolts, "large"', 2, "0.50")
+    inv.add("plain", 1, "1.00")
+    text = to_csv(inv)
+    assert "\r" not in text and text.endswith("\n")
+    rows = list(csv.reader(io.StringIO(text)))
+    assert rows[1][0] == 'Bolts, "large"' and rows[1][3:] == ["1.00", "0.20", "1.20"]
+    assert len(rows) == 4
+
+
+def test_format_amount():
+    assert format_amount(D("1234.5")) == "1234.50"
+    assert format_amount(D("0")) == "0.00"
+    assert format_amount(D("0.125")) == "0.13"
+
+
+def test_cli_reads_json_numbers_as_their_decimal_text(tmp_path, capsys):
+    from billing.cli import main
+    path = tmp_path / "inv.json"
+    path.write_text(json.dumps({"number": "D-1", "customer": "Acme", "lines": [
+        {"description": "x", "unit_price": 1.005, "tax": "zero"},
+        {"description": "y", "quantity": 3, "unit_price": 0.1, "tax": "zero"}]}))
+    assert main(["total", str(path)]) == 0
+    assert capsys.readouterr().out == "D-1: 1.31\n"
+==== solution billing/money.py
+"""Money helpers. See docs/billing.md for the rules."""
+from decimal import ROUND_HALF_UP, Decimal
+
+CENT = Decimal("0.01")
+
+
+def to_amount(value) -> Decimal:
+    """A price, quantity or amount given as a string, int, float or Decimal, as an exact Decimal."""
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, float):
+        return Decimal(repr(value))      # 1.005 means 1.005, not the binary float closest to it
+    if isinstance(value, int):
+        return Decimal(value)
+    return Decimal(str(value).strip())
+
+
+def round_cents(amount) -> Decimal:
+    """Round to whole cents, half up."""
+    return to_amount(amount).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def format_amount(amount) -> str:
+    """'1234.50': two decimals (rounded half up), no thousands separator."""
+    return f"{round_cents(amount):.2f}"
+==== solution billing/tax.py
+"""Tax rates by name."""
+from billing.money import round_cents, to_amount
+
+TAX_RATES = {"standard": "0.20", "reduced": "0.05", "zero": "0"}
+
+
+def rate(name: str):
+    try:
+        return to_amount(TAX_RATES[name])
+    except KeyError:
+        raise ValueError(f"unknown tax rate {name!r}; known: {', '.join(TAX_RATES)}") from None
+
+
+def tax_for(net, name: str):
+    """The tax on a line's (rounded) net amount, rounded to cents."""
+    return round_cents(to_amount(net) * rate(name))
+==== solution billing/discounts.py
+"""Line discounts: "15%" takes a percentage off, "5.00" a fixed amount."""
+from decimal import Decimal
+
+from billing.money import to_amount
+
+
+def apply_discount(amount, discount):
+    """`amount` after the discount (None or "" means no discount). Never below zero."""
+    amount = to_amount(amount)
+    if discount is None or str(discount).strip() == "":
+        return amount
+    text = str(discount).strip()
+    if text.endswith("%"):
+        off = amount * to_amount(text[:-1]) / 100
+    else:
+        off = to_amount(text)
+    return max(amount - off, Decimal(0))
+==== solution billing/invoice.py
+"""Invoices made of lines. See docs/billing.md."""
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+from billing.discounts import apply_discount
+from billing.money import round_cents, to_amount
+from billing.tax import tax_for
+
+ZERO = Decimal("0.00")
+
+
+@dataclass
+class Line:
+    description: str
+    quantity: object
+    unit_price: object
+    tax: str = "standard"        # a name from billing.tax.TAX_RATES
+    discount: object = None      # "15%", "5.00" or None
+
+    @property
+    def net(self) -> Decimal:
+        gross = to_amount(self.quantity) * to_amount(self.unit_price)
+        return round_cents(apply_discount(gross, self.discount))
+
+    @property
+    def tax_amount(self) -> Decimal:
+        return tax_for(self.net, self.tax)
+
+    @property
+    def total(self) -> Decimal:
+        return self.net + self.tax_amount
+
+
+@dataclass
+class Invoice:
+    number: str
+    customer: str
+    lines: list = field(default_factory=list)
+
+    def add(self, *args, **kwargs) -> Line:
+        """Add a Line (same arguments as Line) and return it."""
+        line = Line(*args, **kwargs)
+        self.lines.append(line)
+        return line
+
+    @property
+    def subtotal(self) -> Decimal:
+        return sum((line.net for line in self.lines), ZERO)
+
+    @property
+    def tax_total(self) -> Decimal:
+        return sum((line.tax_amount for line in self.lines), ZERO)
+
+    @property
+    def total(self) -> Decimal:
+        return self.subtotal + self.tax_total
+==== solution billing/export.py
+"""CSV export of an invoice."""
+import csv
+import io
+
+from billing.money import format_amount
+
+HEADER = ["description", "quantity", "unit_price", "net", "tax", "total"]
+
+
+def to_csv(invoice) -> str:
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(HEADER)
+    for line in invoice.lines:
+        writer.writerow([line.description, line.quantity, line.unit_price, format_amount(line.net),
+                         format_amount(line.tax_amount), format_amount(line.total)])
+    writer.writerow(["TOTAL", "", "", format_amount(invoice.subtotal), format_amount(invoice.tax_total),
+                     format_amount(invoice.total)])
+    return out.getvalue()
+==== solution billing/cli.py
+"""billing total FILE | billing csv FILE: read an invoice from JSON and print its total or its CSV export."""
+import json
+import sys
+from decimal import Decimal
+
+from billing.export import to_csv
+from billing.invoice import Invoice
+from billing.money import format_amount
+
+
+def load(path) -> Invoice:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f, parse_float=Decimal)
+    invoice = Invoice(data["number"], data["customer"])
+    for item in data["lines"]:
+        invoice.add(item["description"], item.get("quantity", 1), item["unit_price"], item.get("tax", "standard"),
+                    item.get("discount"))
+    return invoice
+
+
+def main(argv=None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) != 2 or args[0] not in ("total", "csv"):
+        print("usage: billing (total|csv) FILE", file=sys.stderr)
+        return 2
+    invoice = load(args[1])
+    if args[0] == "csv":
+        sys.stdout.write(to_csv(invoice))
+    else:
+        print(f"{invoice.number}: {format_amount(invoice.total)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

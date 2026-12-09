@@ -1,0 +1,104 @@
+name: py_billing_dates
+split: dev
+lang: python
+kind: bugfix
+==== prompt
+Customers on monthly plans that start near the end of a month get crashes or wrong due dates (billing/periods.py and billing/invoice.py). Make add_months and due_dates do exactly what their docstrings say, including across year ends, and add tests.
+==== file pyproject.toml
+[project]
+name = "billing"
+version = "0.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file billing/__init__.py
+==== file billing/periods.py
+"""Billing periods."""
+from datetime import date
+
+
+def add_months(d: date, months: int) -> date:
+    """The same day `months` months later. If that month is shorter, the last day of that month instead
+    (2024-01-31 + 1 month = 2024-02-29). months is 0 or more."""
+    return d.replace(month=d.month + months)
+==== file billing/invoice.py
+"""Invoice schedules."""
+from datetime import date
+
+from billing.periods import add_months
+
+
+def due_dates(start: date, count: int) -> list[date]:
+    """The first `count` monthly due dates: start, start + 1 month, start + 2 months, ... Each one is computed from
+    start, so a plan that starts on the 31st falls on the last day of shorter months and is back on the 31st
+    whenever the month has one."""
+    dates = [start]
+    d = start
+    for _ in range(count - 1):
+        d = add_months(d, 1)
+        dates.append(d)
+    return dates
+==== file tests/test_periods.py
+from datetime import date
+
+from billing.periods import add_months
+
+
+def test_simple():
+    assert add_months(date(2024, 3, 10), 1) == date(2024, 4, 10)
+==== hidden test_hidden_billing.py
+from datetime import date
+
+from billing.invoice import due_dates
+from billing.periods import add_months
+
+
+def test_month_end_clamps():
+    assert add_months(date(2024, 1, 31), 1) == date(2024, 2, 29)
+    assert add_months(date(2025, 1, 31), 1) == date(2025, 2, 28)
+    assert add_months(date(2024, 3, 31), 1) == date(2024, 4, 30)
+
+
+def test_year_rollover():
+    assert add_months(date(2024, 12, 15), 1) == date(2025, 1, 15)
+    assert add_months(date(2024, 11, 30), 3) == date(2025, 2, 28)
+    assert add_months(date(2024, 5, 5), 12) == date(2025, 5, 5)
+    assert add_months(date(2024, 5, 5), 25) == date(2026, 6, 5)
+
+
+def test_zero_months():
+    assert add_months(date(2024, 2, 29), 0) == date(2024, 2, 29)
+
+
+def test_due_dates_are_computed_from_the_start():
+    assert due_dates(date(2024, 1, 31), 4) == [date(2024, 1, 31), date(2024, 2, 29), date(2024, 3, 31),
+                                                date(2024, 4, 30)]
+    assert due_dates(date(2024, 11, 15), 3) == [date(2024, 11, 15), date(2024, 12, 15), date(2025, 1, 15)]
+
+
+def test_no_due_dates():
+    assert due_dates(date(2024, 1, 1), 0) == []
+==== solution billing/periods.py
+"""Billing periods."""
+import calendar
+from datetime import date
+
+
+def add_months(d: date, months: int) -> date:
+    """The same day `months` months later. If that month is shorter, the last day of that month instead
+    (2024-01-31 + 1 month = 2024-02-29). months is 0 or more."""
+    total = d.month - 1 + months
+    year, month = d.year + total // 12, total % 12 + 1
+    return date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
+==== solution billing/invoice.py
+"""Invoice schedules."""
+from datetime import date
+
+from billing.periods import add_months
+
+
+def due_dates(start: date, count: int) -> list[date]:
+    """The first `count` monthly due dates: start, start + 1 month, start + 2 months, ... Each one is computed from
+    start, so a plan that starts on the 31st falls on the last day of shorter months and is back on the 31st
+    whenever the month has one."""
+    return [add_months(start, i) for i in range(count)]

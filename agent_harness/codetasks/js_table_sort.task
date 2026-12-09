@@ -1,0 +1,145 @@
+name: js_table_sort
+split: dev
+lang: js
+kind: bugfix
+==== prompt
+Sorting in the table view is broken: '10' sorts before '9', sorting reorders the caller's original array, and rows with no value end up in random places. Make sortRows in src/table.js behave exactly as its doc comment says (src/render.js uses it), and add tests (`npm test`).
+==== file package.json
+{
+  "name": "table-view",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}
+==== file src/table.js
+'use strict';
+
+/**
+ * sortRows(rows, key, dir = 'asc') -> a NEW array of the rows sorted by row[key]; rows itself is not changed.
+ * - if both values are numbers or numeric strings ('10', '2.5'), they compare as numbers; otherwise both compare as
+ *   lower-case text
+ * - rows whose value is missing (undefined or null) go last, in both directions, in their original order
+ * - the sort is stable: rows with equal values keep their original order, in both directions
+ * - dir is 'asc' or 'desc'; anything else throws a RangeError
+ */
+function sortRows(rows, key, dir = 'asc') {
+  return rows.sort((a, b) => (a[key] > b[key] ? 1 : -1) * (dir === 'desc' ? -1 : 1));
+}
+
+module.exports = { sortRows };
+==== file src/render.js
+'use strict';
+const { sortRows } = require('./table');
+
+/** renderTable(rows, columns, sortBy) -> lines of text: a header line, then one line per row, sorted by sortBy. */
+function renderTable(rows, columns, sortBy) {
+  const lines = [columns.join(' | ')];
+  for (const row of sortRows(rows, sortBy)) lines.push(columns.map((c) => String(row[c] ?? '')).join(' | '));
+  return lines;
+}
+
+module.exports = { renderTable };
+==== file test/render.test.js
+const test = require('node:test');
+const assert = require('node:assert');
+const { renderTable } = require('../src/render');
+
+test('header line', () => {
+  assert.deepStrictEqual(renderTable([], ['a', 'b'], 'a'), ['a | b']);
+});
+==== hidden test_hidden_table.test.cjs
+const test = require('node:test');
+const assert = require('node:assert');
+const { sortRows } = require('./src/table');
+const { renderTable } = require('./src/render');
+
+const ids = (rows) => rows.map((r) => r.id);
+
+test('numeric strings sort as numbers', () => {
+  const rows = [{ id: 1, n: '10' }, { id: 2, n: '9' }, { id: 3, n: 2.5 }, { id: 4, n: '100' }];
+  assert.deepStrictEqual(ids(sortRows(rows, 'n')), [3, 2, 1, 4]);
+  assert.deepStrictEqual(ids(sortRows(rows, 'n', 'desc')), [4, 1, 2, 3]);
+});
+
+test('does not change the input', () => {
+  const rows = [{ id: 1, n: 3 }, { id: 2, n: 1 }];
+  const copy = JSON.parse(JSON.stringify(rows));
+  const out = sortRows(rows, 'n');
+  assert.deepStrictEqual(rows, copy);
+  assert.notStrictEqual(out, rows);
+});
+
+test('text is case-insensitive', () => {
+  const rows = [{ id: 1, s: 'banana' }, { id: 2, s: 'Apple' }, { id: 3, s: 'cherry' }];
+  assert.deepStrictEqual(ids(sortRows(rows, 's')), [2, 1, 3]);
+});
+
+test('missing values go last both ways', () => {
+  const rows = [{ id: 1 }, { id: 2, n: 5 }, { id: 3, n: null }, { id: 4, n: 1 }];
+  assert.deepStrictEqual(ids(sortRows(rows, 'n')), [4, 2, 1, 3]);
+  assert.deepStrictEqual(ids(sortRows(rows, 'n', 'desc')), [2, 4, 1, 3]);
+});
+
+test('stable for equal values, in both directions', () => {
+  const rows = [{ id: 1, g: 'b' }, { id: 2, g: 'a' }, { id: 3, g: 'b' }, { id: 4, g: 'a' }];
+  assert.deepStrictEqual(ids(sortRows(rows, 'g')), [2, 4, 1, 3]);
+  assert.deepStrictEqual(ids(sortRows(rows, 'g', 'desc')), [1, 3, 2, 4]);
+});
+
+test('bad direction', () => {
+  assert.throws(() => sortRows([], 'x', 'up'), RangeError);
+});
+
+test('renderTable uses the sorted order', () => {
+  const rows = [{ name: 'b', qty: '10' }, { name: 'a', qty: '9' }];
+  assert.deepStrictEqual(renderTable(rows, ['name', 'qty'], 'qty'), ['name | qty', 'a | 9', 'b | 10']);
+});
+==== solution src/table.js
+'use strict';
+
+function isMissing(v) {
+  return v === undefined || v === null;
+}
+
+function asNumber(v) {
+  if (typeof v === 'number') return v;
+  if (typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v))) return Number(v);
+  return null;
+}
+
+function compare(a, b) {
+  const x = asNumber(a);
+  const y = asNumber(b);
+  if (x !== null && y !== null) return x - y;
+  const s = String(a).toLowerCase();
+  const t = String(b).toLowerCase();
+  return s < t ? -1 : s > t ? 1 : 0;
+}
+
+/**
+ * sortRows(rows, key, dir = 'asc') -> a NEW array of the rows sorted by row[key]; rows itself is not changed.
+ * - if both values are numbers or numeric strings ('10', '2.5'), they compare as numbers; otherwise both compare as
+ *   lower-case text
+ * - rows whose value is missing (undefined or null) go last, in both directions, in their original order
+ * - the sort is stable: rows with equal values keep their original order, in both directions
+ * - dir is 'asc' or 'desc'; anything else throws a RangeError
+ */
+function sortRows(rows, key, dir = 'asc') {
+  if (dir !== 'asc' && dir !== 'desc') throw new RangeError(`dir must be 'asc' or 'desc', got ${dir}`);
+  const sign = dir === 'desc' ? -1 : 1;
+  return rows
+    .map((row, index) => ({ row, index }))
+    .sort((p, q) => {
+      const a = p.row[key];
+      const b = q.row[key];
+      const ma = isMissing(a);
+      const mb = isMissing(b);
+      if (ma || mb) return ma === mb ? p.index - q.index : ma ? 1 : -1;
+      return sign * compare(a, b) || p.index - q.index;
+    })
+    .map((p) => p.row);
+}
+
+module.exports = { sortRows };

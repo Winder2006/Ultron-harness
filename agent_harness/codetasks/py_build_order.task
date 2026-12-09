@@ -1,0 +1,260 @@
+name: py_build_order
+split: holdout
+lang: python
+kind: bugfix
+level: hard
+==== prompt
+build_order in buildgraph/order.py is unreliable: a dependency cycle isn't reported (the build just runs the tasks in some order), the order changes from one run of the same Taskfile to the next, and an optional dependency like ?lint is skipped even when lint is defined. Make build_order behave exactly as its docstring says.
+==== file pyproject.toml
+[project]
+name = "buildgraph"
+version = "0.5.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file buildgraph/__init__.py
+"""A small task runner: a Taskfile declares tasks and their dependencies; we run them in a valid order."""
+==== file buildgraph/graph.py
+"""Taskfile parsing.
+
+    # a comment
+    task NAME: DEP, DEP, ?OPTIONAL_DEP
+"""
+from dataclasses import dataclass, field
+
+
+class GraphError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Dep:
+    name: str
+    optional: bool = False
+
+
+@dataclass
+class Task:
+    name: str
+    deps: set = field(default_factory=set)
+
+
+def parse(text: str) -> dict:
+    """{name: Task} from a Taskfile."""
+    tasks = {}
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if not line.startswith("task ") or ":" not in line:
+            raise GraphError(f"line {number}: expected 'task NAME: DEPS'")
+        name, _, deps = line[5:].partition(":")
+        name = name.strip()
+        if name in tasks:
+            raise GraphError(f"line {number}: task {name!r} is defined twice")
+        task = Task(name)
+        for item in deps.split(","):
+            item = item.strip()
+            if item:
+                task.deps.add(Dep(item[1:], True) if item.startswith("?") else Dep(item))
+        tasks[name] = task
+    return tasks
+==== file buildgraph/order.py
+"""The order to run tasks in."""
+from buildgraph.graph import GraphError
+
+
+def build_order(tasks, targets):
+    """The tasks to run for `targets` (a list of names), each after every task it depends on.
+
+    - Only the targets and what they depend on (directly or not) are included, each once.
+    - Among the tasks whose dependencies have all run, the alphabetically first one runs next.
+    - An optional dependency (?name) counts only when that task is defined. A required dependency that isn't
+      defined raises GraphError("task 'x' needs 'y', which isn't defined").
+    - A dependency cycle raises GraphError("cycle: a -> b -> c -> a"), where "a -> b" means a depends on b, starting
+      from the alphabetically first task in the cycle.
+    - An unknown target raises GraphError("no task 'x'").
+    """
+    order, seen = [], set()
+
+    def visit(name, path):
+        if name in seen:
+            return
+        if name in path:
+            raise GraphError("cycle: " + " -> ".join(path + [name]))
+        task = tasks.get(name)
+        if task is None:
+            raise GraphError(f"no task {name!r}")
+        seen.add(name)
+        for dep in task.deps:
+            if dep.optional:
+                continue
+            if dep.name not in tasks:
+                raise GraphError(f"task {name!r} needs {dep.name!r}, which isn't defined")
+            visit(dep.name, path + [name])
+        order.append(name)
+
+    for target in targets:
+        visit(target, [])
+    return order
+==== file buildgraph/runner.py
+"""Running tasks."""
+from buildgraph.order import build_order
+
+
+def run(tasks, targets, execute):
+    """Call execute(name) for each task in build_order(tasks, targets) and stop at the first one that returns False.
+    Returns (done, failed): the tasks that ran OK, and the one that failed (or None)."""
+    done = []
+    for name in build_order(tasks, targets):
+        if not execute(name):
+            return done, name
+        done.append(name)
+    return done, None
+==== file tests/test_order.py
+from buildgraph.graph import parse
+from buildgraph.order import build_order
+from buildgraph.runner import run
+
+
+def test_a_chain():
+    tasks = parse("task a: b\ntask b: c\ntask c:\n")
+    assert build_order(tasks, ["a"]) == ["c", "b", "a"]
+
+
+def test_runner_stops_at_the_first_failure():
+    tasks = parse("task a: b\ntask b: c\ntask c:\n")
+    assert run(tasks, ["a"], lambda name: name != "b") == (["c"], "b")
+==== hidden test_hidden_order.py
+import pytest
+
+from buildgraph.graph import GraphError, parse
+from buildgraph.order import build_order
+
+FILE = """
+task app: zlib, auth, ?lint
+task auth: crypto
+task zlib:
+task crypto:
+task docs: app
+task lint:
+"""
+
+
+def test_alphabetical_tie_breaking():
+    assert build_order(parse(FILE), ["app"]) == ["crypto", "auth", "lint", "zlib", "app"]
+    wide = parse("task all: " + ", ".join(f"t{i}" for i in range(12)) + "\n"
+                 + "".join(f"task t{i}:\n" for i in range(12)))
+    assert build_order(wide, ["all"]) == sorted(f"t{i}" for i in range(12)) + ["all"]
+
+
+def test_only_what_the_targets_need():
+    tasks = parse(FILE)
+    assert build_order(tasks, ["auth"]) == ["crypto", "auth"]
+    assert build_order(tasks, ["zlib", "auth"]) == ["crypto", "auth", "zlib"]
+    assert build_order(tasks, ["docs"]) == ["crypto", "auth", "lint", "zlib", "app", "docs"]
+    assert build_order(tasks, ["app", "app"]).count("app") == 1
+
+
+def test_optional_dependencies():
+    assert build_order(parse("task a: ?b, ?missing\ntask b:\n"), ["a"]) == ["b", "a"]
+    with pytest.raises(GraphError, match="task 'a' needs 'c', which isn't defined"):
+        build_order(parse("task a: c\n"), ["a"])
+
+
+def test_cycles_are_always_reported():
+    tasks = parse("task x: b\ntask b: c\ntask c: d\ntask d: b\ntask y:\n")
+    with pytest.raises(GraphError, match=r"^cycle: b -> c -> d -> b$"):
+        build_order(tasks, ["x"])
+    with pytest.raises(GraphError, match=r"^cycle: b -> c -> d -> b$"):
+        build_order(tasks, ["y", "x"])
+    with pytest.raises(GraphError, match=r"^cycle: a -> a$"):
+        build_order(parse("task a: a\n"), ["a"])
+
+
+def test_the_cycle_starts_at_its_alphabetically_first_task():
+    with pytest.raises(GraphError, match=r"^cycle: m -> z -> q -> m$"):
+        build_order(parse("task m: z\ntask z: q\ntask q: m\n"), ["z"])
+    with pytest.raises(GraphError, match=r"^cycle: m -> z -> q -> m$"):
+        build_order(parse("task a: z\ntask m: z\ntask z: q\ntask q: m\n"), ["a"])
+
+
+def test_unknown_target():
+    with pytest.raises(GraphError, match="no task 'nope'"):
+        build_order(parse(FILE), ["nope"])
+==== solution buildgraph/order.py
+"""The order to run tasks in."""
+import heapq
+from collections import defaultdict
+
+from buildgraph.graph import GraphError
+
+
+def build_order(tasks, targets):
+    """The tasks to run for `targets` (a list of names), each after every task it depends on.
+
+    - Only the targets and what they depend on (directly or not) are included, each once.
+    - Among the tasks whose dependencies have all run, the alphabetically first one runs next.
+    - An optional dependency (?name) counts only when that task is defined. A required dependency that isn't
+      defined raises GraphError("task 'x' needs 'y', which isn't defined").
+    - A dependency cycle raises GraphError("cycle: a -> b -> c -> a"), where "a -> b" means a depends on b, starting
+      from the alphabetically first task in the cycle.
+    - An unknown target raises GraphError("no task 'x'").
+    """
+    for target in targets:
+        if target not in tasks:
+            raise GraphError(f"no task {target!r}")
+    deps_of = {}
+    stack = sorted(set(targets), reverse=True)
+    while stack:
+        name = stack.pop()
+        if name in deps_of:
+            continue
+        deps = set()
+        for dep in sorted(tasks[name].deps, key=lambda d: d.name):
+            if dep.name not in tasks:
+                if dep.optional:
+                    continue
+                raise GraphError(f"task {name!r} needs {dep.name!r}, which isn't defined")
+            deps.add(dep.name)
+        deps_of[name] = deps
+        stack.extend(sorted(deps - deps_of.keys(), reverse=True))
+    _check_cycles(deps_of)
+    waiting = {name: len(deps) for name, deps in deps_of.items()}
+    users = defaultdict(list)
+    for name, deps in deps_of.items():
+        for dep in deps:
+            users[dep].append(name)
+    ready = [name for name, count in waiting.items() if count == 0]
+    heapq.heapify(ready)
+    order = []
+    while ready:
+        name = heapq.heappop(ready)
+        order.append(name)
+        for user in users[name]:
+            waiting[user] -= 1
+            if waiting[user] == 0:
+                heapq.heappush(ready, user)
+    return order
+
+
+def _check_cycles(deps_of):
+    state = {}
+
+    def visit(name, path):
+        state[name] = "active"
+        path.append(name)
+        for dep in sorted(deps_of[name]):
+            if state.get(dep) == "active":
+                cycle = path[path.index(dep):]
+                start = cycle.index(min(cycle))
+                cycle = cycle[start:] + cycle[:start]
+                raise GraphError("cycle: " + " -> ".join(cycle + [cycle[0]]))
+            if dep not in state:
+                visit(dep, path)
+        path.pop()
+        state[name] = "done"
+
+    for name in sorted(deps_of):
+        if name not in state:
+            visit(name, [])

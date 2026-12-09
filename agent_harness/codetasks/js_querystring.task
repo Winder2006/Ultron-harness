@@ -1,0 +1,144 @@
+name: js_querystring
+split: dev
+lang: js
+kind: bugfix
+==== prompt
+parse and stringify in lib/qs.js only handle the simplest cases. Make both do everything their doc comments describe (decoding and encoding, '+' as a space, repeated keys, flags without '=', a leading '?', arrays, null and undefined), and add tests. `npm test` runs the tests.
+==== file package.json
+{
+  "name": "qs-lite",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}
+==== file lib/qs.js
+'use strict';
+
+/**
+ * parse('a=1&b=two') -> { a: '1', b: 'two' }
+ * - the value is everything after the first '='
+ * - '+' means a space, and %XX escapes are decoded, in keys and in values
+ * - a key that appears more than once collects its values in an array, in order: 'a=1&a=2' -> { a: ['1', '2'] }
+ * - a key without '=' gets the empty string: 'flag' -> { flag: '' }
+ * - a leading '?' is ignored, and empty pieces ('a=1&&b=2') are skipped
+ */
+function parse(qs) {
+  const out = {};
+  for (const piece of qs.split('&')) {
+    const [key, value] = piece.split('=');
+    out[key] = value;
+  }
+  return out;
+}
+
+/**
+ * stringify({ a: '1', b: ['x', 'y'] }) -> 'a=1&b=x&b=y'
+ * - keys and values are percent-encoded like encodeURIComponent, except that spaces become '+'
+ * - keys keep their insertion order; an array value repeats the key once per element
+ * - undefined values are left out; null becomes an empty value ('k=')
+ */
+function stringify(obj) {
+  return Object.keys(obj).map((k) => k + '=' + obj[k]).join('&');
+}
+
+module.exports = { parse, stringify };
+==== file test/qs.test.js
+const test = require('node:test');
+const assert = require('node:assert');
+const { parse } = require('../lib/qs');
+
+test('simple pairs', () => {
+  assert.deepStrictEqual(parse('a=1&b=two'), { a: '1', b: 'two' });
+});
+==== hidden test_hidden_qs.test.cjs
+const test = require('node:test');
+const assert = require('node:assert');
+const { parse, stringify } = require('./lib/qs');
+
+test('decoding', () => {
+  assert.deepStrictEqual(parse('name=Ada+Lovelace&city=S%C3%A3o%20Paulo'), { name: 'Ada Lovelace', city: 'São Paulo' });
+  assert.deepStrictEqual(parse('a%20b=c'), { 'a b': 'c' });
+});
+
+test('repeated keys become arrays', () => {
+  assert.deepStrictEqual(parse('a=1&a=2&b=3&a=4'), { a: ['1', '2', '4'], b: '3' });
+});
+
+test('flags, a leading ?, empty pieces', () => {
+  assert.deepStrictEqual(parse('?flag&x=1&&y='), { flag: '', x: '1', y: '' });
+  assert.deepStrictEqual(parse(''), {});
+});
+
+test('values containing =', () => {
+  assert.deepStrictEqual(parse('t=a=b'), { t: 'a=b' });
+});
+
+test('stringify encodes', () => {
+  assert.strictEqual(stringify({ q: 'a b&c', 'k y': 'é' }), 'q=a+b%26c&k+y=%C3%A9');
+});
+
+test('stringify arrays, null and undefined', () => {
+  assert.strictEqual(stringify({ a: ['1', '2'], b: null, c: undefined, d: 0 }), 'a=1&a=2&b=&d=0');
+});
+
+test('round trip', () => {
+  const obj = { s: 'x y+z', list: ['1', '2'], e: '' };
+  assert.deepStrictEqual(parse(stringify(obj)), obj);
+});
+==== solution lib/qs.js
+'use strict';
+
+function decode(s) {
+  return decodeURIComponent(s.replace(/\+/g, ' '));
+}
+
+function encode(s) {
+  return encodeURIComponent(String(s)).replace(/%20/g, '+');
+}
+
+/**
+ * parse('a=1&b=two') -> { a: '1', b: 'two' }
+ * - the value is everything after the first '='
+ * - '+' means a space, and %XX escapes are decoded, in keys and in values
+ * - a key that appears more than once collects its values in an array, in order: 'a=1&a=2' -> { a: ['1', '2'] }
+ * - a key without '=' gets the empty string: 'flag' -> { flag: '' }
+ * - a leading '?' is ignored, and empty pieces ('a=1&&b=2') are skipped
+ */
+function parse(qs) {
+  const out = {};
+  const text = qs.startsWith('?') ? qs.slice(1) : qs;
+  for (const piece of text.split('&')) {
+    if (!piece) continue;
+    const i = piece.indexOf('=');
+    const key = decode(i === -1 ? piece : piece.slice(0, i));
+    const value = i === -1 ? '' : decode(piece.slice(i + 1));
+    if (Object.prototype.hasOwnProperty.call(out, key)) {
+      out[key] = [].concat(out[key], value);
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * stringify({ a: '1', b: ['x', 'y'] }) -> 'a=1&b=x&b=y'
+ * - keys and values are percent-encoded like encodeURIComponent, except that spaces become '+'
+ * - keys keep their insertion order; an array value repeats the key once per element
+ * - undefined values are left out; null becomes an empty value ('k=')
+ */
+function stringify(obj) {
+  const parts = [];
+  for (const key of Object.keys(obj)) {
+    const value = obj[key];
+    if (value === undefined) continue;
+    for (const v of Array.isArray(value) ? value : [value]) {
+      parts.push(encode(key) + '=' + (v === null ? '' : encode(v)));
+    }
+  }
+  return parts.join('&');
+}
+
+module.exports = { parse, stringify };

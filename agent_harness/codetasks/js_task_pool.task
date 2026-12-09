@@ -1,0 +1,286 @@
+name: js_task_pool
+split: dev
+lang: js
+kind: bugfix
+level: hard
+==== prompt
+runAll in lib/pool.js misbehaves in production: results sometimes come back in the wrong order; when a task fails, runAll rejects but other tasks keep starting in the background (we saw writes happen after the job had already been reported as failed); and `retries: 2` only tries twice. The doc comment on runAll says exactly how it must behave; make it do all of that. `npm test` runs the tests.
+==== file package.json
+{
+  "name": "task-pool",
+  "version": "0.4.0",
+  "private": true,
+  "main": "lib/index.js",
+  "scripts": {
+    "test": "node --test"
+  }
+}
+==== file lib/index.js
+'use strict';
+
+const { runAll } = require('./pool.js');
+const { mapLimit } = require('./map.js');
+
+module.exports = { runAll, mapLimit };
+==== file lib/map.js
+'use strict';
+
+const { runAll } = require('./pool.js');
+
+/** Call fn(item, index) for every item, with runAll's options; resolves to the results in the items' order. */
+function mapLimit(items, fn, options) {
+  return runAll(items.map((item, index) => () => fn(item, index)), options);
+}
+
+module.exports = { mapLimit };
+==== file lib/pool.js
+'use strict';
+
+/**
+ * Run `tasks` (functions that return a value or a promise) with at most `options.concurrency` running at once.
+ *
+ * - Resolves to the results in the same order as `tasks`, whatever order they finish in.
+ * - concurrency: a positive integer (default 4); anything else makes runAll reject with a RangeError.
+ * - retries: how many more times a failing task is tried (default 0), so `retries: 2` means at most 3 calls.
+ * - A task fails when it throws (even synchronously) or its promise rejects, once its retries are used up.
+ *   After a failure no new task starts, and runAll rejects with that error once the tasks that are already
+ *   running have settled. If several tasks fail, the first failure wins.
+ * - signal: an AbortSignal. Once it is aborted no new task starts, and runAll rejects with signal.reason once
+ *   the running tasks have settled (unless every task had already finished).
+ * - onProgress(done, total) is called after each task succeeds.
+ */
+async function runAll(tasks, { concurrency = 4, retries = 0, signal, onProgress } = {}) {
+  const results = [];
+  let next = 0;
+  let done = 0;
+
+  async function attempt(task) {
+    let lastError;
+    for (let i = 0; i < Math.max(1, retries); i++) {
+      try {
+        return await task();
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    throw lastError;
+  }
+
+  async function worker() {
+    while (next < tasks.length) {
+      if (signal && signal.aborted) throw signal.reason;
+      const task = tasks[next++];
+      const value = await attempt(task);
+      results.push(value);
+      done++;
+      if (onProgress) onProgress(done, tasks.length);
+    }
+  }
+
+  const workers = [];
+  for (let i = 0; i < concurrency; i++) workers.push(worker());
+  await Promise.all(workers);
+  return results;
+}
+
+module.exports = { runAll };
+==== file test/pool.test.js
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { runAll } = require('../lib/pool.js');
+
+test('runs every task', async () => {
+  const out = await runAll([async () => 'a', () => 'b', async () => 'c'], { concurrency: 2 });
+  assert.deepEqual([...out].sort(), ['a', 'b', 'c']);
+});
+==== hidden test_hidden_pool.test.cjs
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { runAll, mapLimit } = require('./lib/index.js');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('results keep the order of the tasks', async () => {
+  const delays = [40, 5, 25, 0, 15];
+  const out = await runAll(delays.map((ms, i) => async () => { await sleep(ms); return i; }), { concurrency: 3 });
+  assert.deepEqual(out, [0, 1, 2, 3, 4]);
+});
+
+test('never more than `concurrency` tasks at once', async () => {
+  let running = 0;
+  let peak = 0;
+  const tasks = Array.from({ length: 12 }, (_, i) => async () => {
+    running++;
+    peak = Math.max(peak, running);
+    await sleep(3 + ((i * 7) % 11));
+    running--;
+    return i;
+  });
+  const out = await runAll(tasks, { concurrency: 3 });
+  assert.equal(peak, 3);
+  assert.deepEqual(out, [...Array(12).keys()]);
+});
+
+test('retries: N means at most N + 1 calls', async () => {
+  const flaky = (failures) => {
+    let calls = 0;
+    const fn = async () => {
+      calls++;
+      if (calls <= failures) throw new Error(`fail ${calls}`);
+      return 'ok';
+    };
+    fn.calls = () => calls;
+    return fn;
+  };
+  const a = flaky(2);
+  assert.deepEqual(await runAll([a], { retries: 2 }), ['ok']);
+  assert.equal(a.calls(), 3);
+  const b = flaky(2);
+  await assert.rejects(runAll([b], { retries: 1 }), /fail 2/);
+  assert.equal(b.calls(), 2);
+  const c = flaky(1);
+  await assert.rejects(runAll([c]), /fail 1/);
+  assert.equal(c.calls(), 1);
+});
+
+test('after a failure no new task starts, and runAll waits for the running ones', async () => {
+  const started = [];
+  let slowFinished = false;
+  const tasks = [
+    async () => { started.push(0); await sleep(10); throw new Error('boom'); },
+    async () => { started.push(1); await sleep(80); slowFinished = true; return 1; },
+    ...Array.from({ length: 6 }, (_, i) => async () => { started.push(i + 2); await sleep(5); return i + 2; }),
+  ];
+  await assert.rejects(runAll(tasks, { concurrency: 2 }), /boom/);
+  assert.equal(slowFinished, true, 'runAll settled before the running task finished');
+  await sleep(100);
+  assert.deepEqual(started, [0, 1]);
+});
+
+test('the first failure wins', async () => {
+  const tasks = [
+    async () => { await sleep(40); throw new Error('late'); },
+    async () => { await sleep(5); throw new Error('early'); },
+  ];
+  await assert.rejects(runAll(tasks, { concurrency: 2 }), /early/);
+});
+
+test('a task that throws synchronously is a failure like any other', async () => {
+  let calls = 0;
+  const task = () => { calls++; throw new Error('sync'); };
+  await assert.rejects(runAll([task], { retries: 1 }), /sync/);
+  assert.equal(calls, 2);
+});
+
+test('abort: no new tasks, waits for the running ones, rejects with the reason', async () => {
+  const controller = new AbortController();
+  const started = [];
+  let finished = 0;
+  const durations = [150, 10, 100, 10, 10, 10];
+  const tasks = durations.map((ms, i) => async () => { started.push(i); await sleep(ms); finished++; return i; });
+  setTimeout(() => controller.abort(new Error('stopped')), 50);
+  await assert.rejects(runAll(tasks, { concurrency: 2, signal: controller.signal }), /stopped/);
+  assert.deepEqual(started, [0, 1, 2]);
+  assert.equal(finished, 3);
+});
+
+test('an already aborted signal starts nothing', async () => {
+  let calls = 0;
+  await assert.rejects(runAll([async () => { calls++; }], { signal: AbortSignal.abort(new Error('nope')) }), /nope/);
+  assert.equal(calls, 0);
+});
+
+test('concurrency must be a positive integer', async () => {
+  for (const concurrency of [0, -1, 1.5, NaN, '2']) {
+    await assert.rejects(runAll([async () => 1], { concurrency }), RangeError, String(concurrency));
+  }
+  assert.deepEqual(await runAll([async () => 1, async () => 2], { concurrency: 10 }), [1, 2]);
+});
+
+test('onProgress and mapLimit', async () => {
+  const seen = [];
+  const out = await mapLimit([30, 1, 12], async (ms, i) => { await sleep(ms); return `${i}:${ms}`; },
+    { concurrency: 2, onProgress: (done, total) => seen.push([done, total]) });
+  assert.deepEqual(out, ['0:30', '1:1', '2:12']);
+  assert.deepEqual(seen, [[1, 3], [2, 3], [3, 3]]);
+});
+
+test('no tasks', async () => {
+  assert.deepEqual(await runAll([]), []);
+});
+==== solution lib/pool.js
+'use strict';
+
+/**
+ * Run `tasks` (functions that return a value or a promise) with at most `options.concurrency` running at once.
+ *
+ * - Resolves to the results in the same order as `tasks`, whatever order they finish in.
+ * - concurrency: a positive integer (default 4); anything else makes runAll reject with a RangeError.
+ * - retries: how many more times a failing task is tried (default 0), so `retries: 2` means at most 3 calls.
+ * - A task fails when it throws (even synchronously) or its promise rejects, once its retries are used up.
+ *   After a failure no new task starts, and runAll rejects with that error once the tasks that are already
+ *   running have settled. If several tasks fail, the first failure wins.
+ * - signal: an AbortSignal. Once it is aborted no new task starts, and runAll rejects with signal.reason once
+ *   the running tasks have settled (unless every task had already finished).
+ * - onProgress(done, total) is called after each task succeeds.
+ */
+async function runAll(tasks, { concurrency = 4, retries = 0, signal, onProgress } = {}) {
+  if (!Number.isInteger(concurrency) || concurrency < 1) {
+    throw new RangeError(`concurrency must be a positive integer, got ${concurrency}`);
+  }
+  if (!Number.isInteger(retries) || retries < 0) {
+    throw new RangeError(`retries must be a non-negative integer, got ${retries}`);
+  }
+  const results = new Array(tasks.length);
+  let next = 0;
+  let done = 0;
+  let failed = false;
+  let error;
+
+  function fail(err) {
+    if (!failed) {
+      failed = true;
+      error = err;
+    }
+  }
+
+  async function attempt(task) {
+    for (let i = 0; ; i++) {
+      try {
+        return await task();
+      } catch (err) {
+        if (i >= retries) throw err;
+      }
+    }
+  }
+
+  async function worker() {
+    while (!failed && next < tasks.length) {
+      if (signal && signal.aborted) {
+        fail(signal.reason);
+        return;
+      }
+      const index = next++;
+      try {
+        results[index] = await attempt(tasks[index]);
+      } catch (err) {
+        fail(err);
+        return;
+      }
+      done++;
+      if (onProgress) onProgress(done, tasks.length);
+    }
+  }
+
+  const workers = [];
+  for (let i = 0; i < Math.min(concurrency, tasks.length); i++) workers.push(worker());
+  await Promise.all(workers);
+  if (failed) throw error;
+  return results;
+}
+
+module.exports = { runAll };

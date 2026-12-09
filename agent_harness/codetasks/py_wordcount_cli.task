@@ -1,0 +1,147 @@
+name: py_wordcount_cli
+split: dev
+lang: python
+kind: feature
+==== prompt
+Extend the wordcount command-line tool (wordcount/cli.py and wordcount/core.py):
+1. --top N prints only the N most frequent words.
+2. --ignore-case counts words case-insensitively and prints them in lower case (the default stays case-sensitive).
+3. Words with the same count are printed in alphabetical order (today ties come out in whatever order they were found).
+4. A missing input file prints `error: no such file: <path>` to stderr and returns exit code 2 instead of a traceback.
+The output stays one `word count` pair per line, most frequent first. Add tests.
+==== file pyproject.toml
+[project]
+name = "wordcount"
+version = "0.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file wordcount/__init__.py
+==== file wordcount/core.py
+"""Word counting."""
+import re
+from collections import Counter
+
+WORD = re.compile(r"[A-Za-z']+")
+
+
+def count_words(text: str) -> Counter:
+    return Counter(WORD.findall(text))
+==== file wordcount/cli.py
+"""wordcount: print how often each word occurs in a file.
+
+    python -m wordcount.cli FILE
+"""
+import argparse
+import sys
+
+from wordcount.core import count_words
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="wordcount")
+    ap.add_argument("file")
+    args = ap.parse_args(argv)
+    with open(args.file, encoding="utf-8") as f:
+        counts = count_words(f.read())
+    for word, n in sorted(counts.items(), key=lambda kv: -kv[1]):
+        print(f"{word} {n}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+==== file tests/test_core.py
+from wordcount.core import count_words
+
+
+def test_counts():
+    assert count_words("a b a")["a"] == 2
+==== hidden test_hidden_wordcount.py
+from wordcount.cli import main
+
+
+def run(tmp_path, capsys, text, *args):
+    f = tmp_path / "in.txt"
+    f.write_text(text)
+    code = main([str(f), *args])
+    out = capsys.readouterr()
+    return code, out.out.splitlines(), out.err
+
+
+def test_ties_are_alphabetical(tmp_path, capsys):
+    code, lines, _ = run(tmp_path, capsys, "pear apple pear banana apple cherry")
+    assert code == 0 and lines == ["apple 2", "pear 2", "banana 1", "cherry 1"]
+
+
+def test_top(tmp_path, capsys):
+    _, lines, _ = run(tmp_path, capsys, "b a b c a b", "--top", "2")
+    assert lines == ["b 3", "a 2"]
+
+
+def test_ignore_case(tmp_path, capsys):
+    _, lines, _ = run(tmp_path, capsys, "The the THE cat Cat", "--ignore-case")
+    assert lines == ["the 3", "cat 2"]
+
+
+def test_case_sensitive_by_default(tmp_path, capsys):
+    _, lines, _ = run(tmp_path, capsys, "Cat cat")
+    assert sorted(lines) == ["Cat 1", "cat 1"]
+
+
+def test_missing_file(tmp_path, capsys):
+    missing = tmp_path / "nope.txt"
+    code = main([str(missing)])
+    err = capsys.readouterr().err
+    assert code == 2 and f"error: no such file: {missing}" in err
+
+
+def test_top_and_ignore_case_together(tmp_path, capsys):
+    _, lines, _ = run(tmp_path, capsys, "B b a A a c", "--ignore-case", "--top", "1")
+    assert lines == ["a 3"]
+==== solution wordcount/core.py
+"""Word counting."""
+import re
+from collections import Counter
+
+WORD = re.compile(r"[A-Za-z']+")
+
+
+def count_words(text: str, ignore_case: bool = False) -> Counter:
+    if ignore_case:
+        text = text.lower()
+    return Counter(WORD.findall(text))
+==== solution wordcount/cli.py
+"""wordcount: print how often each word occurs in a file.
+
+    python -m wordcount.cli FILE [--top N] [--ignore-case]
+"""
+import argparse
+import sys
+
+from wordcount.core import count_words
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="wordcount")
+    ap.add_argument("file")
+    ap.add_argument("--top", type=int, default=None, help="only the N most frequent words")
+    ap.add_argument("--ignore-case", action="store_true", help="count words case-insensitively")
+    args = ap.parse_args(argv)
+    try:
+        with open(args.file, encoding="utf-8") as f:
+            text = f.read()
+    except FileNotFoundError:
+        print(f"error: no such file: {args.file}", file=sys.stderr)
+        return 2
+    counts = count_words(text, ignore_case=args.ignore_case)
+    rows = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    if args.top is not None:
+        rows = rows[:args.top]
+    for word, n in rows:
+        print(f"{word} {n}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

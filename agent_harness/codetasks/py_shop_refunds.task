@@ -1,0 +1,607 @@
+name: py_shop_refunds
+split: dev
+lang: python
+kind: feature
+level: hard
+==== prompt
+Add refunds to the shop.
+- OrderService.refund(order_id, refund_id, amount_cents, at) records a new RefundIssued event and returns the order, like the other service methods.
+- Only a paid or shipped order can be refunded. The amount must be positive, and the refunds of an order can never add up to more than was paid. Breaking a rule raises OrderError, like the other commands.
+- Refund ids make refunds safe to retry: calling refund again with a refund_id the order already has, and the same amount, does nothing (no new event, no error), even after a restart. The same refund_id with a different amount is an OrderError.
+- Order gets refunded_cents. A partial refund doesn't change the status; once everything paid has been refunded the status becomes "refunded", and a refunded order can't be paid, shipped or cancelled any more.
+- Projections: daily_revenue subtracts each refund on the day of the refund; order_summaries gets a "refunded" amount and the "refunded" status; outstanding (what customers still owe) is not affected by refunds.
+- Event files written before this change must still load, and the new event must survive the JSON-lines store like the others.
+==== file pyproject.toml
+[project]
+name = "shop"
+version = "3.0.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file shop/__init__.py
+"""An event-sourced order system: every change is an event, and state is rebuilt by replaying them."""
+==== file shop/errors.py
+class OrderError(Exception):
+    """A command broke a rule; nothing was recorded."""
+==== file shop/events.py
+"""Domain events. Every change to an order is one of these; the order's state is rebuilt by replaying them."""
+from dataclasses import asdict, dataclass, fields
+
+
+@dataclass(frozen=True)
+class OrderPlaced:
+    order_id: str
+    items: tuple   # ((sku, quantity, unit_cents), ...)
+    at: str        # ISO date, e.g. "2026-03-01"
+
+
+@dataclass(frozen=True)
+class PaymentReceived:
+    order_id: str
+    amount_cents: int
+    at: str
+
+
+@dataclass(frozen=True)
+class OrderShipped:
+    order_id: str
+    at: str
+
+
+@dataclass(frozen=True)
+class OrderCancelled:
+    order_id: str
+    at: str
+
+
+EVENT_TYPES = {cls.__name__: cls for cls in (OrderPlaced, PaymentReceived, OrderShipped, OrderCancelled)}
+
+
+def to_dict(event) -> dict:
+    data = asdict(event)
+    if isinstance(event, OrderPlaced):
+        data["items"] = [list(item) for item in event.items]
+    return {"type": type(event).__name__, **data}
+
+
+def from_dict(data: dict):
+    data = dict(data)
+    cls = EVENT_TYPES[data.pop("type")]
+    if cls is OrderPlaced:
+        data["items"] = tuple(tuple(item) for item in data["items"])
+    names = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in names})
+==== file shop/order.py
+"""The order aggregate: its state is rebuilt from events; its commands check the rules and return new events."""
+from shop.errors import OrderError
+from shop.events import OrderCancelled, OrderPlaced, OrderShipped, PaymentReceived
+
+
+class Order:
+    def __init__(self, order_id):
+        self.order_id = order_id
+        self.status = None          # None (no such order), "placed", "paid", "shipped" or "cancelled"
+        self.items = ()
+        self.total_cents = 0
+        self.paid_cents = 0
+        self.version = 0            # how many events have been applied
+
+    @classmethod
+    def replay(cls, order_id, events):
+        order = cls(order_id)
+        for event in events:
+            order.apply(event)
+        return order
+
+    # state ---------------------------------------------------------------------------------------------------
+    def apply(self, event):
+        if isinstance(event, OrderPlaced):
+            self.status, self.items = "placed", event.items
+            self.total_cents = sum(qty * cents for _, qty, cents in event.items)
+        elif isinstance(event, PaymentReceived):
+            self.paid_cents += event.amount_cents
+            if self.paid_cents >= self.total_cents:
+                self.status = "paid"
+        elif isinstance(event, OrderShipped):
+            self.status = "shipped"
+        elif isinstance(event, OrderCancelled):
+            self.status = "cancelled"
+        else:
+            raise TypeError(f"unknown event {event!r}")
+        self.version += 1
+
+    # commands: check the rules, return the events to record ----------------------------------------------------
+    def place(self, items, at):
+        if self.status is not None:
+            raise OrderError(f"order {self.order_id} already exists")
+        items = tuple((str(sku), int(qty), int(cents)) for sku, qty, cents in items)
+        if not items or any(qty <= 0 or cents < 0 for _, qty, cents in items):
+            raise OrderError("an order needs items with positive quantities and prices of at least 0")
+        return [OrderPlaced(self.order_id, items, at)]
+
+    def pay(self, amount_cents, at):
+        self._require("placed")
+        if amount_cents <= 0 or self.paid_cents + amount_cents > self.total_cents:
+            raise OrderError(f"a payment of {amount_cents} doesn't fit: {self.total_cents - self.paid_cents} is due")
+        return [PaymentReceived(self.order_id, amount_cents, at)]
+
+    def ship(self, at):
+        self._require("paid")
+        return [OrderShipped(self.order_id, at)]
+
+    def cancel(self, at):
+        self._require("placed")
+        return [OrderCancelled(self.order_id, at)]
+
+    def _require(self, *statuses):
+        if self.status is None:
+            raise OrderError(f"no order {self.order_id}")
+        if self.status not in statuses:
+            raise OrderError(f"order {self.order_id} is {self.status}")
+==== file shop/store.py
+"""The event store: an append-only JSON-lines file (one event per line), also kept in memory."""
+import json
+import os
+
+from shop.events import from_dict, to_dict
+
+
+class EventStore:
+    def __init__(self, path=None):
+        self.path = path
+        self.events = []
+        if path and os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                self.events = [from_dict(json.loads(line)) for line in f if line.strip()]
+
+    def append(self, events):
+        events = list(events)
+        if self.path:
+            with open(self.path, "a", encoding="utf-8") as f:
+                for event in events:
+                    f.write(json.dumps(to_dict(event)) + "\n")
+        self.events.extend(events)
+
+    def for_order(self, order_id):
+        return [e for e in self.events if e.order_id == order_id]
+==== file shop/service.py
+"""The application service: load an order from its events, run a command, record the new events."""
+from shop.order import Order
+from shop.store import EventStore
+
+
+class OrderService:
+    def __init__(self, store: EventStore):
+        self.store = store
+
+    def load(self, order_id) -> Order:
+        return Order.replay(order_id, self.store.for_order(order_id))
+
+    def _run(self, order_id, command, *args) -> Order:
+        order = self.load(order_id)
+        events = getattr(order, command)(*args)
+        self.store.append(events)
+        for event in events:
+            order.apply(event)
+        return order
+
+    def place_order(self, order_id, items, at):
+        return self._run(order_id, "place", items, at)
+
+    def pay(self, order_id, amount_cents, at):
+        return self._run(order_id, "pay", amount_cents, at)
+
+    def ship(self, order_id, at):
+        return self._run(order_id, "ship", at)
+
+    def cancel(self, order_id, at):
+        return self._run(order_id, "cancel", at)
+==== file shop/projections.py
+"""Read models built straight from the list of events (they don't use Order)."""
+from collections import defaultdict
+
+from shop.events import OrderCancelled, OrderPlaced, OrderShipped, PaymentReceived
+
+
+def daily_revenue(events) -> dict:
+    """{date: cents received that day}, in date order."""
+    out = defaultdict(int)
+    for e in events:
+        if isinstance(e, PaymentReceived):
+            out[e.at] += e.amount_cents
+    return dict(sorted(out.items()))
+
+
+def order_summaries(events) -> dict:
+    """{order_id: {"status": ..., "total": cents, "paid": cents}}"""
+    out = {}
+    for e in events:
+        if isinstance(e, OrderPlaced):
+            out[e.order_id] = {"status": "placed", "total": sum(q * c for _, q, c in e.items), "paid": 0}
+        elif isinstance(e, PaymentReceived):
+            summary = out[e.order_id]
+            summary["paid"] += e.amount_cents
+            if summary["paid"] >= summary["total"]:
+                summary["status"] = "paid"
+        elif isinstance(e, OrderShipped):
+            out[e.order_id]["status"] = "shipped"
+        elif isinstance(e, OrderCancelled):
+            out[e.order_id]["status"] = "cancelled"
+    return out
+
+
+def outstanding(events) -> int:
+    """Cents customers still owe: total - paid, over the orders that aren't cancelled."""
+    return sum(s["total"] - s["paid"] for s in order_summaries(events).values() if s["status"] != "cancelled")
+==== file tests/test_orders.py
+import pytest
+
+from shop.errors import OrderError
+from shop.projections import daily_revenue, order_summaries, outstanding
+from shop.service import OrderService
+from shop.store import EventStore
+
+
+def test_place_pay_ship(tmp_path):
+    svc = OrderService(EventStore(str(tmp_path / "events.jsonl")))
+    svc.place_order("o1", [("tea", 2, 450)], "2026-03-01")
+    assert svc.pay("o1", 400, "2026-03-01").status == "placed"
+    assert svc.pay("o1", 500, "2026-03-02").status == "paid"
+    assert svc.ship("o1", "2026-03-03").status == "shipped"
+    again = OrderService(EventStore(str(tmp_path / "events.jsonl"))).load("o1")
+    assert (again.status, again.paid_cents, again.version) == ("shipped", 900, 4)
+
+
+def test_rules():
+    svc = OrderService(EventStore())
+    svc.place_order("o1", [("tea", 1, 300)], "2026-03-01")
+    with pytest.raises(OrderError):
+        svc.ship("o1", "2026-03-01")
+    with pytest.raises(OrderError):
+        svc.pay("o1", 301, "2026-03-01")
+    svc.cancel("o1", "2026-03-02")
+    with pytest.raises(OrderError):
+        svc.pay("o1", 300, "2026-03-02")
+
+
+def test_projections():
+    store = EventStore()
+    svc = OrderService(store)
+    svc.place_order("a", [("tea", 1, 300)], "2026-03-01")
+    svc.pay("a", 300, "2026-03-01")
+    svc.place_order("b", [("pot", 1, 2000)], "2026-03-01")
+    svc.pay("b", 500, "2026-03-02")
+    assert daily_revenue(store.events) == {"2026-03-01": 300, "2026-03-02": 500}
+    assert order_summaries(store.events)["b"]["paid"] == 500
+    assert outstanding(store.events) == 1500
+==== hidden test_hidden_refunds.py
+import json
+
+import pytest
+
+from shop.errors import OrderError
+from shop.events import from_dict, to_dict
+from shop.projections import daily_revenue, order_summaries, outstanding
+from shop.service import OrderService
+from shop.store import EventStore
+
+ITEMS = [("tea", 2, 450), ("pot", 1, 2100)]   # 3000 cents
+
+
+def paid_order(tmp_path, order_id="o1", ship=False):
+    store = EventStore(str(tmp_path / f"{order_id}.jsonl"))
+    svc = OrderService(store)
+    svc.place_order(order_id, ITEMS, "2026-03-01")
+    svc.pay(order_id, 3000, "2026-03-01")
+    if ship:
+        svc.ship(order_id, "2026-03-02")
+    return store, svc
+
+
+def test_a_partial_then_a_full_refund(tmp_path):
+    _, svc = paid_order(tmp_path)
+    order = svc.refund("o1", "r1", 1000, "2026-03-03")
+    assert (order.status, order.refunded_cents) == ("paid", 1000)
+    order = svc.refund("o1", "r2", 2000, "2026-03-04")
+    assert (order.status, order.refunded_cents, order.paid_cents) == ("refunded", 3000, 3000)
+
+
+def test_refunds_after_shipping_and_what_a_refunded_order_can_do(tmp_path):
+    _, svc = paid_order(tmp_path, ship=True)
+    assert svc.refund("o1", "r1", 500, "2026-03-05").status == "shipped"
+    assert svc.refund("o1", "r2", 2500, "2026-03-06").status == "refunded"
+    _, svc = paid_order(tmp_path, "o2")
+    svc.refund("o2", "r1", 3000, "2026-03-05")
+    for command, args in (("ship", ("2026-03-06",)), ("cancel", ("2026-03-06",)), ("pay", (100, "2026-03-06"))):
+        with pytest.raises(OrderError):
+            getattr(svc, command)("o2", *args)
+
+
+def test_refund_rules(tmp_path):
+    store, svc = paid_order(tmp_path)
+    with pytest.raises(OrderError):
+        svc.refund("o1", "r1", 3001, "2026-03-03")
+    svc.refund("o1", "r1", 2000, "2026-03-03")
+    with pytest.raises(OrderError):
+        svc.refund("o1", "r2", 1001, "2026-03-03")
+    for amount in (0, -5):
+        with pytest.raises(OrderError):
+            svc.refund("o1", "r3", amount, "2026-03-03")
+    assert len(store.for_order("o1")) == 3
+    unpaid = OrderService(EventStore())
+    unpaid.place_order("o9", ITEMS, "2026-03-01")
+    unpaid.pay("o9", 1000, "2026-03-01")
+    with pytest.raises(OrderError):
+        unpaid.refund("o9", "r1", 100, "2026-03-02")
+    with pytest.raises(OrderError):
+        unpaid.refund("nope", "r1", 100, "2026-03-02")
+
+
+def test_refund_ids_make_retries_safe_even_after_a_restart(tmp_path):
+    store, svc = paid_order(tmp_path)
+    svc.refund("o1", "r1", 1000, "2026-03-03")
+    assert svc.refund("o1", "r1", 1000, "2026-03-03").refunded_cents == 1000
+    fresh = OrderService(EventStore(store.path))
+    assert fresh.refund("o1", "r1", 1000, "2026-03-04").refunded_cents == 1000
+    with pytest.raises(OrderError):
+        fresh.refund("o1", "r1", 999, "2026-03-04")
+    fresh.refund("o1", "r2", 2000, "2026-03-04")
+    assert fresh.refund("o1", "r2", 2000, "2026-03-05").status == "refunded"
+    assert len(EventStore(store.path).for_order("o1")) == 4
+    _, other = paid_order(tmp_path, "o5")
+    assert other.refund("o5", "r1", 10, "2026-03-03").refunded_cents == 10
+
+
+def test_old_event_files_load_and_the_new_event_round_trips(tmp_path):
+    path = tmp_path / "old.jsonl"
+    path.write_text("\n".join(json.dumps(d) for d in [
+        {"type": "OrderPlaced", "order_id": "a", "items": [["tea", 1, 300]], "at": "2026-01-01"},
+        {"type": "PaymentReceived", "order_id": "a", "amount_cents": 300, "at": "2026-01-02"},
+        {"type": "OrderShipped", "order_id": "a", "at": "2026-01-03"}]) + "\n")
+    svc = OrderService(EventStore(str(path)))
+    assert svc.load("a").status == "shipped" and svc.load("a").refunded_cents == 0
+    svc.refund("a", "r1", 300, "2026-01-04")
+    again = EventStore(str(path))
+    assert type(again.events[-1]).__name__ == "RefundIssued" and len(again.events) == 4
+    assert from_dict(to_dict(again.events[-1])) == again.events[-1]
+    assert OrderService(again).load("a").status == "refunded"
+
+
+def test_projections(tmp_path):
+    store, svc = paid_order(tmp_path)
+    svc.place_order("o2", [("cup", 4, 250)], "2026-03-01")
+    svc.pay("o2", 500, "2026-03-02")
+    svc.refund("o1", "r1", 1200, "2026-03-02")
+    svc.refund("o1", "r2", 1800, "2026-03-04")
+    events = store.events
+    assert daily_revenue(events) == {"2026-03-01": 3000, "2026-03-02": -700, "2026-03-04": -1800}
+    summaries = order_summaries(events)
+    assert summaries["o1"] == {"status": "refunded", "total": 3000, "paid": 3000, "refunded": 3000}
+    assert summaries["o2"] == {"status": "placed", "total": 1000, "paid": 500, "refunded": 0}
+    assert outstanding(events) == 500
+==== solution shop/events.py
+"""Domain events. Every change to an order is one of these; the order's state is rebuilt by replaying them."""
+from dataclasses import asdict, dataclass, fields
+
+
+@dataclass(frozen=True)
+class OrderPlaced:
+    order_id: str
+    items: tuple   # ((sku, quantity, unit_cents), ...)
+    at: str        # ISO date, e.g. "2026-03-01"
+
+
+@dataclass(frozen=True)
+class PaymentReceived:
+    order_id: str
+    amount_cents: int
+    at: str
+
+
+@dataclass(frozen=True)
+class OrderShipped:
+    order_id: str
+    at: str
+
+
+@dataclass(frozen=True)
+class OrderCancelled:
+    order_id: str
+    at: str
+
+
+@dataclass(frozen=True)
+class RefundIssued:
+    order_id: str
+    refund_id: str
+    amount_cents: int
+    at: str
+
+
+EVENT_TYPES = {cls.__name__: cls
+               for cls in (OrderPlaced, PaymentReceived, OrderShipped, OrderCancelled, RefundIssued)}
+
+
+def to_dict(event) -> dict:
+    data = asdict(event)
+    if isinstance(event, OrderPlaced):
+        data["items"] = [list(item) for item in event.items]
+    return {"type": type(event).__name__, **data}
+
+
+def from_dict(data: dict):
+    data = dict(data)
+    cls = EVENT_TYPES[data.pop("type")]
+    if cls is OrderPlaced:
+        data["items"] = tuple(tuple(item) for item in data["items"])
+    names = {f.name for f in fields(cls)}
+    return cls(**{k: v for k, v in data.items() if k in names})
+==== solution shop/order.py
+"""The order aggregate: its state is rebuilt from events; its commands check the rules and return new events."""
+from shop.errors import OrderError
+from shop.events import OrderCancelled, OrderPlaced, OrderShipped, PaymentReceived, RefundIssued
+
+
+class Order:
+    def __init__(self, order_id):
+        self.order_id = order_id
+        self.status = None          # None (no such order), "placed", "paid", "shipped", "cancelled" or "refunded"
+        self.items = ()
+        self.total_cents = 0
+        self.paid_cents = 0
+        self.refunded_cents = 0
+        self.refunds = {}           # refund_id -> amount_cents
+        self.version = 0            # how many events have been applied
+
+    @classmethod
+    def replay(cls, order_id, events):
+        order = cls(order_id)
+        for event in events:
+            order.apply(event)
+        return order
+
+    # state ---------------------------------------------------------------------------------------------------
+    def apply(self, event):
+        if isinstance(event, OrderPlaced):
+            self.status, self.items = "placed", event.items
+            self.total_cents = sum(qty * cents for _, qty, cents in event.items)
+        elif isinstance(event, PaymentReceived):
+            self.paid_cents += event.amount_cents
+            if self.paid_cents >= self.total_cents:
+                self.status = "paid"
+        elif isinstance(event, OrderShipped):
+            self.status = "shipped"
+        elif isinstance(event, OrderCancelled):
+            self.status = "cancelled"
+        elif isinstance(event, RefundIssued):
+            self.refunds[event.refund_id] = event.amount_cents
+            self.refunded_cents += event.amount_cents
+            if self.refunded_cents >= self.paid_cents:
+                self.status = "refunded"
+        else:
+            raise TypeError(f"unknown event {event!r}")
+        self.version += 1
+
+    # commands: check the rules, return the events to record ----------------------------------------------------
+    def place(self, items, at):
+        if self.status is not None:
+            raise OrderError(f"order {self.order_id} already exists")
+        items = tuple((str(sku), int(qty), int(cents)) for sku, qty, cents in items)
+        if not items or any(qty <= 0 or cents < 0 for _, qty, cents in items):
+            raise OrderError("an order needs items with positive quantities and prices of at least 0")
+        return [OrderPlaced(self.order_id, items, at)]
+
+    def pay(self, amount_cents, at):
+        self._require("placed")
+        if amount_cents <= 0 or self.paid_cents + amount_cents > self.total_cents:
+            raise OrderError(f"a payment of {amount_cents} doesn't fit: {self.total_cents - self.paid_cents} is due")
+        return [PaymentReceived(self.order_id, amount_cents, at)]
+
+    def ship(self, at):
+        self._require("paid")
+        return [OrderShipped(self.order_id, at)]
+
+    def cancel(self, at):
+        self._require("placed")
+        return [OrderCancelled(self.order_id, at)]
+
+    def refund(self, refund_id, amount_cents, at):
+        if self.status is None:
+            raise OrderError(f"no order {self.order_id}")
+        if refund_id in self.refunds:          # a retry: fine when it's the same refund, an error otherwise
+            if self.refunds[refund_id] != amount_cents:
+                raise OrderError(f"refund {refund_id} was for {self.refunds[refund_id]}, not {amount_cents}")
+            return []
+        self._require("paid", "shipped")
+        if amount_cents <= 0:
+            raise OrderError("a refund must be positive")
+        if self.refunded_cents + amount_cents > self.paid_cents:
+            raise OrderError(f"a refund of {amount_cents} is more than the "
+                             f"{self.paid_cents - self.refunded_cents} left to refund")
+        return [RefundIssued(self.order_id, refund_id, amount_cents, at)]
+
+    def _require(self, *statuses):
+        if self.status is None:
+            raise OrderError(f"no order {self.order_id}")
+        if self.status not in statuses:
+            raise OrderError(f"order {self.order_id} is {self.status}")
+==== solution shop/service.py
+"""The application service: load an order from its events, run a command, record the new events."""
+from shop.order import Order
+from shop.store import EventStore
+
+
+class OrderService:
+    def __init__(self, store: EventStore):
+        self.store = store
+
+    def load(self, order_id) -> Order:
+        return Order.replay(order_id, self.store.for_order(order_id))
+
+    def _run(self, order_id, command, *args) -> Order:
+        order = self.load(order_id)
+        events = getattr(order, command)(*args)
+        self.store.append(events)
+        for event in events:
+            order.apply(event)
+        return order
+
+    def place_order(self, order_id, items, at):
+        return self._run(order_id, "place", items, at)
+
+    def pay(self, order_id, amount_cents, at):
+        return self._run(order_id, "pay", amount_cents, at)
+
+    def ship(self, order_id, at):
+        return self._run(order_id, "ship", at)
+
+    def cancel(self, order_id, at):
+        return self._run(order_id, "cancel", at)
+
+    def refund(self, order_id, refund_id, amount_cents, at):
+        return self._run(order_id, "refund", refund_id, amount_cents, at)
+==== solution shop/projections.py
+"""Read models built straight from the list of events (they don't use Order)."""
+from collections import defaultdict
+
+from shop.events import OrderCancelled, OrderPlaced, OrderShipped, PaymentReceived, RefundIssued
+
+
+def daily_revenue(events) -> dict:
+    """{date: cents received that day, minus that day's refunds}, in date order."""
+    out = defaultdict(int)
+    for e in events:
+        if isinstance(e, PaymentReceived):
+            out[e.at] += e.amount_cents
+        elif isinstance(e, RefundIssued):
+            out[e.at] -= e.amount_cents
+    return dict(sorted(out.items()))
+
+
+def order_summaries(events) -> dict:
+    """{order_id: {"status": ..., "total": cents, "paid": cents, "refunded": cents}}"""
+    out = {}
+    for e in events:
+        if isinstance(e, OrderPlaced):
+            out[e.order_id] = {"status": "placed", "total": sum(q * c for _, q, c in e.items), "paid": 0,
+                               "refunded": 0}
+        elif isinstance(e, PaymentReceived):
+            summary = out[e.order_id]
+            summary["paid"] += e.amount_cents
+            if summary["paid"] >= summary["total"]:
+                summary["status"] = "paid"
+        elif isinstance(e, OrderShipped):
+            out[e.order_id]["status"] = "shipped"
+        elif isinstance(e, OrderCancelled):
+            out[e.order_id]["status"] = "cancelled"
+        elif isinstance(e, RefundIssued):
+            summary = out[e.order_id]
+            summary["refunded"] += e.amount_cents
+            if summary["refunded"] >= summary["paid"]:
+                summary["status"] = "refunded"
+    return out
+
+
+def outstanding(events) -> int:
+    """Cents customers still owe: total - paid, over the orders that aren't cancelled."""
+    return sum(s["total"] - s["paid"] for s in order_summaries(events).values() if s["status"] != "cancelled")

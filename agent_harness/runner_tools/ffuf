@@ -1,0 +1,6 @@
+#!/bin/bash
+# ffuf inside the network runner (bound in by the harness). Always through the scope proxy (-x: Go programs skip
+# HTTP_PROXY for loopback addresses), with the run's thread, rate and time limits appended (ffuf keeps the LAST value
+# of a repeated flag), non-interactive. The proxy's own per-run limits apply whatever flags are used.
+exec /opt/ultron/tools/ffuf "$@" -x "${HTTP_PROXY}" -t "${ULTRON_FFUF_THREADS:-8}" -rate "${ULTRON_FFUF_RATE:-50}" \
+  -maxtime "${ULTRON_FFUF_MAXTIME:-60}" -noninteractive

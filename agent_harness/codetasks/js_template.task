@@ -1,0 +1,273 @@
+name: js_template
+split: holdout
+lang: js
+kind: bugfix
+level: hard
+==== prompt
+lib/template.js has bugs and gaps. Users reported: a list nested inside a list renders wrong; inside {{#items}} you can't use outer values like {{currency}}; someone who set their display name to {{{secret}}} saw another field's value in the page (values are text and must never be treated as template); and apostrophes aren't escaped. Implement everything in the "Template syntax" section of README.md. Keep render(template, data) and escapeHtml(value) working as they are called today. `npm test` runs the tests.
+==== file package.json
+{
+  "name": "mini-mustache",
+  "version": "1.1.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}
+==== file README.md
+# mini-mustache
+
+`render(template, data)` fills in a template; `escapeHtml(value)` is the escaping it uses.
+
+## Template syntax
+
+- `{{name}}` inserts a value, HTML-escaped: `&`, `<`, `>`, `"` and `'` become `&amp;`, `&lt;`, `&gt;`, `&quot;`
+  and `&#39;`.
+- `{{{name}}}` inserts a value without escaping.
+- Names can be dotted: `{{user.name}}`. `{{.}}` is the current value (handy in a section over a list of strings).
+- Spaces inside a tag are allowed: `{{ name }}`, `{{# items }}` and `{{/ items }}` work.
+- A missing value (undefined or null) inserts nothing. Other values are turned into text: `0` gives `0`, `false`
+  gives `false`.
+- `{{#name}}...{{/name}}` is a section:
+  - a non-empty array renders the inside once per item, with that item as the current value;
+  - any other truthy value renders the inside once, with that value as the current value;
+  - a falsy value or an empty array renders nothing.
+- `{{^name}}...{{/name}}` is an inverted section: its inside renders once when the value is falsy or an empty
+  array.
+- Sections can be nested, also sections with the same name.
+- Name lookup: a name is looked up in the current value first, then in the values of the enclosing sections, and
+  last in the data passed to render. The first one that has the name wins, even when its value is empty. For a
+  dotted name only the first part is looked up this way, and the rest is followed from there: `{{user.name}}` takes
+  `user` from the nearest value that has a `user`, then its `name`.
+- Values are inserted as text: anything in a value that looks like a tag stays exactly as it is.
+- An unclosed section, or a closing tag that doesn't match the section that is open, throws an Error whose message
+  names the tag. This happens whatever the data is.
+==== file lib/template.js
+'use strict';
+
+const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"]/g, (ch) => ESCAPES[ch]);
+}
+
+function show(value) {
+  return value === undefined || value === null ? '' : value;
+}
+
+/** Fill in `template` with `data`. See README.md for the syntax. */
+function render(template, data) {
+  let out = template.replace(/\{\{#(\w+)\}\}([\s\S]*?)\{\{\/\1\}\}/g, (_, name, inner) => {
+    const value = data[name];
+    if (!value) return '';
+    if (Array.isArray(value)) return value.map((item) => render(inner, item)).join('');
+    return render(inner, value);
+  });
+  out = out.replace(/\{\{\{(\w+)\}\}\}/g, (_, name) => String(show(data[name])));
+  out = out.replace(/\{\{(\w+)\}\}/g, (_, name) => escapeHtml(show(data[name])));
+  return out;
+}
+
+module.exports = { render, escapeHtml };
+==== file lib/pages.js
+'use strict';
+
+const { render } = require('./template.js');
+
+const ORDER_EMAIL = [
+  'Hello {{customer.name}},',
+  '{{#items}}- {{name}} x{{qty}}: {{price}} {{currency}}',
+  '{{/items}}{{^items}}(no items)',
+  '{{/items}}Total: {{total}} {{currency}}',
+].join('\n');
+
+/** The plain-text order confirmation. */
+function orderEmail(order) {
+  return render(ORDER_EMAIL, order);
+}
+
+module.exports = { orderEmail };
+==== file test/template.test.js
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { render } = require('../lib/template.js');
+
+test('values and sections', () => {
+  assert.equal(render('Hi {{name}}!', { name: '<Bo>' }), 'Hi &lt;Bo&gt;!');
+  assert.equal(render('{{#items}}{{n}},{{/items}}', { items: [{ n: 1 }, { n: 2 }] }), '1,2,');
+});
+==== hidden test_hidden_template.test.cjs
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { render, escapeHtml } = require('./lib/template.js');
+const { orderEmail } = require('./lib/pages.js');
+
+test('escaping', () => {
+  assert.equal(render('{{x}}', { x: '<a href="x">Tom & Jerry\'s</a>' }),
+    '&lt;a href=&quot;x&quot;&gt;Tom &amp; Jerry&#39;s&lt;/a&gt;');
+  assert.equal(render('{{{x}}}', { x: '<b>' }), '<b>');
+  assert.equal(escapeHtml("'"), '&#39;');
+});
+
+test('values are text, never template', () => {
+  const data = { name: '{{{secret}}}', secret: 'hunter2', items: [{ label: '{{secret}}' }] };
+  assert.equal(render('Hi {{name}}! {{#items}}[{{label}}]{{/items}}', data), 'Hi {{{secret}}}! [{{secret}}]');
+  assert.equal(render('{{{a}}}{{b}}', { a: '{{b}}', b: 'B' }), '{{b}}B');
+});
+
+test('missing values and values that are not strings', () => {
+  assert.equal(render('[{{a}}|{{b}}|{{c}}|{{d}}|{{e}}]', { b: null, c: 0, d: false, e: 1.5 }), '[||0|false|1.5]');
+});
+
+test('dotted names and the current value', () => {
+  const user = { name: 'Ann', address: { city: 'Oslo' } };
+  assert.equal(render('{{user.name}} ({{user.address.city}}){{user.missing.x}}', { user }), 'Ann (Oslo)');
+  assert.equal(render('{{#tags}}[{{.}}]{{/tags}}', { tags: ['a', '<b>'] }), '[a][&lt;b&gt;]');
+});
+
+test('spaces inside tags', () => {
+  assert.equal(render('{{ name }} {{{ raw }}} {{# list }}{{ . }}{{/ list }}', { name: 'a', raw: '<i>', list: [1, 2] }),
+    'a <i> 12');
+});
+
+test('sections: lists, objects, falsy values and inverted sections', () => {
+  const t = '{{#items}}{{name}};{{/items}}{{^items}}none{{/items}}';
+  assert.equal(render(t, { items: [{ name: 'a' }, { name: 'b' }] }), 'a;b;');
+  assert.equal(render(t, { items: [] }), 'none');
+  assert.equal(render(t, {}), 'none');
+  assert.equal(render('{{#user}}Hi {{name}}{{/user}}', { user: { name: 'Bo' } }), 'Hi Bo');
+  assert.equal(render('{{#flag}}yes{{/flag}}{{^flag}}no{{/flag}}', { flag: 0 }), 'no');
+  assert.equal(render('{{#flag}}yes{{/flag}}', { flag: true }), 'yes');
+});
+
+test('nested sections, also with the same name', () => {
+  const data = { groups: [{ name: 'g1', groups: [{ name: 'x' }, { name: 'y' }] }, { name: 'g2', groups: [] }] };
+  assert.equal(render('{{#groups}}{{name}}({{#groups}}{{name}},{{/groups}}){{/groups}}', data), 'g1(x,y,)g2()');
+});
+
+test('names are looked up in the enclosing values', () => {
+  const data = { currency: 'EUR', items: [{ name: 'tea', price: 3 }, { name: 'pot', price: 20, currency: 'USD' }] };
+  assert.equal(render('{{#items}}{{name}}: {{price}} {{currency}}; {{/items}}', data), 'tea: 3 EUR; pot: 20 USD; ');
+  assert.equal(render('{{#a}}{{#b}}{{x}}-{{y}}-{{z}}{{/b}}{{/a}}', { z: 'Z', a: { y: 'Y', b: { x: 'X' } } }), 'X-Y-Z');
+  assert.equal(render('{{#items}}{{shop.name}}{{/items}}', { shop: { name: 'S' }, items: [1, 2] }), 'SS');
+  assert.equal(render('{{#inner}}[{{user.name}}]{{/inner}}', { user: { name: 'outer' }, inner: { user: { id: 1 } } }),
+    '[]');
+});
+
+test('unclosed and mismatched sections throw, whatever the data', () => {
+  assert.throws(() => render('{{#a}}x', { a: 1 }), /\ba\b/);
+  assert.throws(() => render('{{#a}}x', {}), /\ba\b/);
+  assert.throws(() => render('{{#a}}{{#b}}{{/a}}{{/b}}', {}), /\b[ab]\b/);
+  assert.throws(() => render('x{{/a}}', {}), /\ba\b/);
+});
+
+test('the order email', () => {
+  const order = { customer: { name: "O'Brien" }, currency: 'EUR', total: 26,
+    items: [{ name: 'tea', qty: 2, price: 6 }, { name: 'pot', qty: 1, price: 20 }] };
+  assert.equal(orderEmail(order), "Hello O&#39;Brien,\n- tea x2: 6 EUR\n- pot x1: 20 EUR\nTotal: 26 EUR");
+  assert.equal(orderEmail({ customer: { name: 'Al' }, currency: 'EUR', total: 0, items: [] }),
+    'Hello Al,\n(no items)\nTotal: 0 EUR');
+});
+==== solution lib/template.js
+'use strict';
+
+const ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (ch) => ESCAPES[ch]);
+}
+
+function show(value) {
+  return value === undefined || value === null ? '' : String(value);
+}
+
+const TAG = /\{\{\{\s*([^}]*?)\s*\}\}\}|\{\{\s*([#^/]?)\s*([^}]*?)\s*\}\}/g;
+
+/** The template as a tree of nodes: text, value, raw, section and inverted (the last two have children). */
+function parse(template) {
+  const root = { children: [] };
+  const stack = [root];
+  const tag = new RegExp(TAG.source, 'g');
+  let last = 0;
+  let m;
+  while ((m = tag.exec(template)) !== null) {
+    const top = stack[stack.length - 1];
+    if (m.index > last) top.children.push({ type: 'text', text: template.slice(last, m.index) });
+    last = tag.lastIndex;
+    if (m[1] !== undefined) {
+      top.children.push({ type: 'raw', name: m[1] });
+      continue;
+    }
+    const sigil = m[2];
+    const name = m[3];
+    if (sigil === '#' || sigil === '^') {
+      const node = { type: sigil === '#' ? 'section' : 'inverted', name, children: [] };
+      top.children.push(node);
+      stack.push(node);
+    } else if (sigil === '/') {
+      if (stack.length === 1) throw new Error(`closing tag {{/${name}}} without an open section`);
+      if (top.name !== name) throw new Error(`section '${top.name}' is closed by {{/${name}}}`);
+      stack.pop();
+    } else {
+      top.children.push({ type: 'value', name });
+    }
+  }
+  if (stack.length > 1) throw new Error(`unclosed section '${stack[stack.length - 1].name}'`);
+  if (last < template.length) root.children.push({ type: 'text', text: template.slice(last) });
+  return root.children;
+}
+
+function isObject(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+/** Look `name` up through the context stack (innermost last); dotted names follow the rest from the first part. */
+function lookup(stack, name) {
+  if (name === '.') return stack[stack.length - 1];
+  const [first, ...rest] = name.split('.');
+  let value;
+  for (let i = stack.length - 1; i >= 0; i--) {
+    if (isObject(stack[i]) && first in stack[i]) {
+      value = stack[i][first];
+      break;
+    }
+  }
+  for (const part of rest) {
+    if (!isObject(value)) return undefined;
+    value = value[part];
+  }
+  return value;
+}
+
+function renderNodes(nodes, stack) {
+  let out = '';
+  for (const node of nodes) {
+    if (node.type === 'text') {
+      out += node.text;
+    } else if (node.type === 'value') {
+      out += escapeHtml(show(lookup(stack, node.name)));
+    } else if (node.type === 'raw') {
+      out += show(lookup(stack, node.name));
+    } else {
+      const value = lookup(stack, node.name);
+      const empty = !value || (Array.isArray(value) && value.length === 0);
+      if (node.type === 'inverted') {
+        if (empty) out += renderNodes(node.children, stack);
+      } else if (!empty) {
+        for (const item of Array.isArray(value) ? value : [value]) out += renderNodes(node.children, [...stack, item]);
+      }
+    }
+  }
+  return out;
+}
+
+/** Fill in `template` with `data`. See README.md for the syntax. */
+function render(template, data) {
+  return renderNodes(parse(template), [data]);
+}
+
+module.exports = { render, escapeHtml };

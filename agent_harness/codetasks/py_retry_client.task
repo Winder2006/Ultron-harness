@@ -1,0 +1,364 @@
+name: py_retry_client
+split: holdout
+lang: python
+kind: bugfix
+level: hard
+==== prompt
+Our HTTP client's retries cause trouble: a POST that timed out was sent again and charged a customer twice; it keeps retrying 404s and 400s; it ignores the Retry-After header of a rate-limited API; one request kept retrying for minutes past its deadline; and the waits grow without the max_delay cap. The docstring of call_with_retry in httpkit/retry.py is the intended behaviour; make it do exactly that.
+==== file pyproject.toml
+[project]
+name = "httpkit"
+version = "0.7.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file httpkit/__init__.py
+"""A small HTTP client over a pluggable transport, with retries."""
+==== file httpkit/messages.py
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Request:
+    method: str
+    url: str
+    headers: dict = field(default_factory=dict)
+    body: bytes = b""
+    idempotency_key: str = None
+
+
+@dataclass
+class Response:
+    status: int
+    headers: dict = field(default_factory=dict)   # header names are lowercase
+    body: bytes = b""
+==== file httpkit/dates.py
+"""HTTP dates (RFC 9110), like 'Sun, 06 Nov 1994 08:49:37 GMT'."""
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+
+
+def parse_http_date(text):
+    """The (UTC) datetime for an HTTP date, or None when `text` isn't one."""
+    try:
+        value = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+==== file httpkit/retry.py
+"""Retrying requests."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    max_attempts: int = 4       # attempts in total, the first one included
+    base_delay: float = 0.5     # seconds
+    max_delay: float = 8.0      # seconds
+    deadline: float = 30.0      # seconds from the start of the first attempt
+
+
+def call_with_retry(send, request, policy, clock, sleep, now=None):
+    """Send `request` with send(request) -> Response, retrying as `policy` allows.
+
+    What is retried:
+    - send raising ConnectionError or TimeoutError, and responses with status 429, 502, 503 or 504. Any other
+      response (2xx, 3xx, other 4xx, 500, 501) is returned at once.
+    - Only idempotent requests are retried: GET, HEAD, OPTIONS, PUT and DELETE (in any case), and any request with
+      an idempotency_key. Other requests are sent once.
+
+    How long to wait:
+    - Before retry number n (n = 1 for the second attempt) wait min(base_delay * 2 ** (n - 1), max_delay) seconds.
+    - A 429 or 503 response with a Retry-After header overrides that. Retry-After is a whole number of seconds or an
+      HTTP date (then the wait is the time from now() until that date, at least 0); it is not capped by max_delay.
+      A Retry-After that is neither is ignored.
+
+    When to stop:
+    - After max_attempts attempts in total.
+    - No attempt starts more than `deadline` seconds after the first one started: if waiting before the next
+      attempt would cross the deadline, stop instead of waiting.
+    - When stopping, return the last response, or raise the last error if the last attempt raised one.
+
+    clock() gives monotonic seconds, sleep(seconds) waits, and now() gives the current UTC datetime.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            response = send(request)
+        except (ConnectionError, TimeoutError):
+            if attempt > policy.max_attempts:
+                raise
+            sleep(policy.base_delay * 2 ** attempt)
+            continue
+        if response.status < 400 or attempt >= policy.max_attempts:
+            return response
+        sleep(policy.base_delay * 2 ** attempt)
+==== file httpkit/client.py
+"""A small HTTP client over a transport function, with retries."""
+import time
+from datetime import datetime, timezone
+
+from httpkit.messages import Request
+from httpkit.retry import RetryPolicy, call_with_retry
+
+
+class Client:
+    def __init__(self, transport, policy=None, clock=time.monotonic, sleep=time.sleep,
+                 now=lambda: datetime.now(timezone.utc)):
+        self.transport = transport
+        self.policy = policy or RetryPolicy()
+        self.clock, self.sleep, self.now = clock, sleep, now
+
+    def request(self, method, url, body=b"", headers=None, idempotency_key=None):
+        req = Request(method, url, dict(headers or {}), body, idempotency_key)
+        if idempotency_key:
+            req.headers["idempotency-key"] = idempotency_key
+        return call_with_retry(self.transport, req, self.policy, self.clock, self.sleep, self.now)
+
+    def get(self, url, **kw):
+        return self.request("GET", url, **kw)
+
+    def post(self, url, body=b"", **kw):
+        return self.request("POST", url, body, **kw)
+
+    def put(self, url, body=b"", **kw):
+        return self.request("PUT", url, body, **kw)
+
+    def delete(self, url, **kw):
+        return self.request("DELETE", url, **kw)
+==== file tests/test_retry.py
+from httpkit.messages import Request, Response
+from httpkit.retry import RetryPolicy, call_with_retry
+
+
+def scripted(responses):
+    sent = []
+
+    def send(request):
+        sent.append(request)
+        return responses.pop(0)
+    return send, sent
+
+
+def test_success_first_time():
+    send, sent = scripted([Response(200)])
+    waits = []
+    result = call_with_retry(send, Request("GET", "https://x.test/"), RetryPolicy(), lambda: 0.0, waits.append)
+    assert result.status == 200 and len(sent) == 1 and waits == []
+
+
+def test_a_503_is_retried():
+    send, sent = scripted([Response(503), Response(200)])
+    result = call_with_retry(send, Request("GET", "https://x.test/"), RetryPolicy(), lambda: 0.0, lambda s: None)
+    assert result.status == 200 and len(sent) == 2
+==== hidden test_hidden_retry.py
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from httpkit.messages import Request, Response
+from httpkit.retry import RetryPolicy, call_with_retry
+
+NOW = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+
+class Fake:
+    """A scripted transport with a fake clock."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.t = 0.0
+        self.sent = []
+        self.waits = []
+
+    def send(self, request):
+        self.sent.append(self.t)
+        item = self.script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.waits.append(seconds)
+        self.t += seconds
+
+    def now(self):
+        return NOW + timedelta(seconds=self.t)
+
+
+def call(script, request=None, **policy):
+    fake = Fake(script)
+    settings = {"max_attempts": 4, "base_delay": 0.5, "max_delay": 8.0, "deadline": 30.0, **policy}
+    try:
+        result = call_with_retry(fake.send, request or Request("GET", "https://api.test/x"), RetryPolicy(**settings),
+                                 fake.clock, fake.sleep, now=fake.now)
+    except Exception as e:
+        result = e
+    return result, fake
+
+
+def R(status, retry_after=None):
+    return Response(status, {} if retry_after is None else {"retry-after": retry_after}, b"")
+
+
+def http_date(when):
+    return when.strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+
+def test_retryable_statuses_with_capped_exponential_backoff():
+    result, fake = call([R(503), R(502), R(429), R(200)])
+    assert result.status == 200 and fake.waits == [0.5, 1.0, 2.0]
+    result, fake = call([R(504)] * 6 + [R(200)], max_attempts=7, base_delay=1.0, max_delay=5.0, deadline=1000)
+    assert result.status == 200 and fake.waits == [1.0, 2.0, 4.0, 5.0, 5.0, 5.0]
+
+
+def test_other_statuses_are_returned_at_once():
+    for status in (200, 301, 400, 404, 409, 500, 501):
+        result, fake = call([R(status), R(200)])
+        assert result.status == status and len(fake.sent) == 1, status
+
+
+def test_at_most_max_attempts():
+    result, fake = call([R(503)] * 10)
+    assert result.status == 503 and len(fake.sent) == 4
+    result, fake = call([ConnectionError("down")] * 10)
+    assert isinstance(result, ConnectionError) and len(fake.sent) == 4
+    result, fake = call([TimeoutError("slow"), R(200)])
+    assert result.status == 200 and fake.waits == [0.5]
+
+
+def test_only_idempotent_requests_are_retried():
+    result, fake = call([TimeoutError("slow"), R(200)], request=Request("POST", "https://api.test/pay", body=b"{}"))
+    assert isinstance(result, TimeoutError) and len(fake.sent) == 1
+    result, fake = call([R(503), R(200)], request=Request("PATCH", "https://api.test/x"))
+    assert result.status == 503 and len(fake.sent) == 1
+    keyed = Request("POST", "https://api.test/pay", body=b"{}", idempotency_key="k-1")
+    result, fake = call([TimeoutError("slow"), R(200)], request=keyed)
+    assert result.status == 200 and len(fake.sent) == 2
+    for method in ("GET", "HEAD", "OPTIONS", "PUT", "DELETE", "get"):
+        result, fake = call([R(503), R(200)], request=Request(method, "https://api.test/x"))
+        assert result.status == 200, method
+
+
+def test_retry_after_in_seconds_and_as_a_date():
+    result, fake = call([R(429, "7"), R(200)])
+    assert result.status == 200 and fake.waits == [7.0]
+    result, fake = call([R(503, "20"), R(200)])
+    assert fake.waits == [20.0]
+    result, fake = call([R(503, http_date(NOW + timedelta(seconds=12))), R(200)])
+    assert result.status == 200 and fake.waits == [12.0]
+    result, fake = call([R(429, http_date(NOW - timedelta(seconds=30))), R(200)])
+    assert result.status == 200 and sum(fake.waits) == 0 and len(fake.sent) == 2
+    result, fake = call([R(429, "soon"), R(200)])
+    assert fake.waits == [0.5]
+    result, fake = call([R(502, "9"), R(200)])
+    assert fake.waits == [0.5]
+
+
+def test_the_deadline():
+    result, fake = call([R(503, "25"), R(503, "10"), R(200)])
+    assert result.status == 503 and fake.sent == [0.0, 25.0] and fake.waits == [25.0]
+    result, fake = call([R(503, "25"), R(503, "5"), R(200)])
+    assert result.status == 200 and fake.sent == [0.0, 25.0, 30.0]
+    result, fake = call([ConnectionError("x")] * 10, base_delay=4.0, max_delay=100.0, deadline=10.0, max_attempts=10)
+    assert isinstance(result, ConnectionError) and fake.sent == [0.0, 4.0]
+
+
+def test_the_client_retries_a_keyed_post_but_not_a_plain_one():
+    from httpkit.client import Client
+    fake = Fake([TimeoutError("slow"), R(200)])
+    client = Client(fake.send, RetryPolicy(), clock=fake.clock, sleep=fake.sleep, now=fake.now)
+    with pytest.raises(TimeoutError):
+        client.post("https://api.test/pay", b"{}")
+    fake = Fake([TimeoutError("slow"), R(201)])
+    client = Client(fake.send, RetryPolicy(), clock=fake.clock, sleep=fake.sleep, now=fake.now)
+    assert client.post("https://api.test/pay", b"{}", idempotency_key="k-9").status == 201
+==== solution httpkit/retry.py
+"""Retrying requests."""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from httpkit.dates import parse_http_date
+
+RETRY_STATUSES = frozenset({429, 502, 503, 504})
+RETRY_AFTER_STATUSES = frozenset({429, 503})
+IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    max_attempts: int = 4       # attempts in total, the first one included
+    base_delay: float = 0.5     # seconds
+    max_delay: float = 8.0      # seconds
+    deadline: float = 30.0      # seconds from the start of the first attempt
+
+
+def call_with_retry(send, request, policy, clock, sleep, now=None):
+    """Send `request` with send(request) -> Response, retrying as `policy` allows.
+
+    What is retried:
+    - send raising ConnectionError or TimeoutError, and responses with status 429, 502, 503 or 504. Any other
+      response (2xx, 3xx, other 4xx, 500, 501) is returned at once.
+    - Only idempotent requests are retried: GET, HEAD, OPTIONS, PUT and DELETE (in any case), and any request with
+      an idempotency_key. Other requests are sent once.
+
+    How long to wait:
+    - Before retry number n (n = 1 for the second attempt) wait min(base_delay * 2 ** (n - 1), max_delay) seconds.
+    - A 429 or 503 response with a Retry-After header overrides that. Retry-After is a whole number of seconds or an
+      HTTP date (then the wait is the time from now() until that date, at least 0); it is not capped by max_delay.
+      A Retry-After that is neither is ignored.
+
+    When to stop:
+    - After max_attempts attempts in total.
+    - No attempt starts more than `deadline` seconds after the first one started: if waiting before the next
+      attempt would cross the deadline, stop instead of waiting.
+    - When stopping, return the last response, or raise the last error if the last attempt raised one.
+
+    clock() gives monotonic seconds, sleep(seconds) waits, and now() gives the current UTC datetime.
+    """
+    now = now or (lambda: datetime.now(timezone.utc))
+    retryable = request.method.upper() in IDEMPOTENT_METHODS or bool(request.idempotency_key)
+    started = clock()
+    attempt = 0
+    while True:
+        attempt += 1
+        response = error = None
+        try:
+            response = send(request)
+        except (ConnectionError, TimeoutError) as e:
+            error = e
+        else:
+            if response.status not in RETRY_STATUSES:
+                return response
+        if not retryable or attempt >= policy.max_attempts:
+            break
+        delay = min(policy.base_delay * 2 ** (attempt - 1), policy.max_delay)
+        if response is not None and response.status in RETRY_AFTER_STATUSES:
+            hinted = _retry_after(response.headers.get("retry-after"), now)
+            if hinted is not None:
+                delay = hinted
+        if clock() + delay - started > policy.deadline:
+            break
+        sleep(delay)
+    if error is not None:
+        raise error
+    return response
+
+
+def _retry_after(value, now):
+    """Seconds to wait for a Retry-After value, or None when it isn't a number of seconds or an HTTP date."""
+    if value is None:
+        return None
+    value = value.strip()
+    if value.isdigit():
+        return float(value)
+    when = parse_http_date(value)
+    if when is None:
+        return None
+    return max(0.0, (when - now()).total_seconds())

@@ -1,0 +1,135 @@
+name: py_rename_module
+split: dev
+lang: python
+kind: refactor
+==== prompt
+Rename the module utils/strs.py to utils/text.py and update every import in the project to use the new name. Keep utils/strs.py as a thin compatibility shim that re-exports everything from utils.text and emits a DeprecationWarning when it is imported. Apart from the shim itself, nothing in the project should import utils.strs any more.
+==== file pyproject.toml
+[project]
+name = "site-tools"
+version = "0.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file README.md
+# site-tools
+
+String helpers live in utils.strs (title_case, truncate).
+==== file utils/__init__.py
+==== file utils/strs.py
+"""String helpers."""
+
+
+def title_case(s: str) -> str:
+    return " ".join(w.capitalize() for w in s.split())
+
+
+def truncate(s: str, n: int) -> str:
+    return s if len(s) <= n else s[: max(0, n - 1)] + "…"
+==== file report.py
+from utils.strs import title_case
+
+
+def heading(s: str) -> str:
+    return title_case(s)
+==== file cli.py
+import utils.strs as strs
+
+
+def short(s: str) -> str:
+    return strs.truncate(s, 5)
+==== file web/__init__.py
+==== file web/views.py
+from utils import strs
+
+
+def page_title(name: str) -> str:
+    return f"{strs.title_case(name)} | Site"
+==== file tests/test_utils.py
+from utils.strs import title_case, truncate
+
+
+def test_helpers():
+    assert title_case("a b") == "A B" and truncate("abcdef", 4) == "abc…"
+==== hidden test_hidden_rename.py
+import importlib
+import pathlib
+import sys
+import warnings
+
+
+def test_new_module():
+    text = importlib.import_module("utils.text")
+    assert text.title_case("hello big world") == "Hello Big World"
+    assert text.truncate("abcdef", 4) == "abc…"
+
+
+def test_shim_warns_and_reexports():
+    sys.modules.pop("utils.strs", None)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        strs = importlib.import_module("utils.strs")
+    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
+    assert strs.title_case("a b") == "A B" and strs.truncate("abc", 5) == "abc"
+
+
+def test_callers_use_the_new_module():
+    for path in pathlib.Path(".").rglob("*.py"):
+        if path.parts[0] in ("utils", "tests", "test") or path.name.startswith("test_") or path.name == "conftest.py":
+            continue
+        source = path.read_text(encoding="utf-8")
+        assert "utils.strs" not in source and "from utils import strs" not in source, path
+
+
+def test_callers_still_work():
+    import cli
+    import report
+    from web import views
+    assert report.heading("quarterly numbers") == "Quarterly Numbers"
+    assert cli.short("abcdefgh") == "abcd…"
+    assert views.page_title("home page") == "Home Page | Site"
+==== solution utils/text.py
+"""String helpers."""
+
+
+def title_case(s: str) -> str:
+    return " ".join(w.capitalize() for w in s.split())
+
+
+def truncate(s: str, n: int) -> str:
+    return s if len(s) <= n else s[: max(0, n - 1)] + "…"
+==== solution utils/strs.py
+"""Deprecated: use utils.text instead."""
+import warnings
+
+from utils.text import *  # noqa: F401,F403
+
+warnings.warn("utils.strs is deprecated; import utils.text instead", DeprecationWarning, stacklevel=2)
+==== solution report.py
+from utils.text import title_case
+
+
+def heading(s: str) -> str:
+    return title_case(s)
+==== solution cli.py
+import utils.text as text
+
+
+def short(s: str) -> str:
+    return text.truncate(s, 5)
+==== solution web/views.py
+from utils import text
+
+
+def page_title(name: str) -> str:
+    return f"{text.title_case(name)} | Site"
+==== solution tests/test_utils.py
+from utils.text import title_case, truncate
+
+
+def test_helpers():
+    assert title_case("a b") == "A B" and truncate("abcdef", 4) == "abc…"
+==== solution README.md
+# site-tools
+
+String helpers live in utils.text (title_case, truncate). utils.strs still works but is deprecated.

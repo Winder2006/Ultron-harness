@@ -1,0 +1,180 @@
+name: js_lru
+split: holdout
+lang: js
+kind: bugfix
+==== prompt
+lib/lru.js doesn't behave like an LRU cache: reading a key doesn't make it recently used, the cache holds one entry too many, and updating a key doesn't refresh it. It's also missing peek, delete, size and the capacity check that its doc comment lists. Make it match the doc comment and add tests (`npm test`).
+==== file package.json
+{
+  "name": "lru-lite",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}
+==== file lib/lru.js
+'use strict';
+
+/**
+ * An LRU cache holding at most `capacity` entries (capacity must be at least 1, else a RangeError).
+ * - get(key): the value (undefined if absent); marks the key as most recently used
+ * - set(key, value): adds or updates the key and marks it most recently used; when the cache is then too big, the
+ *   least recently used entry is dropped. Returns the cache.
+ * - has(key): true if present; does NOT change recency
+ * - peek(key): the value, without changing recency
+ * - delete(key): removes the key; returns true if it was there
+ * - size: the number of entries (a getter)
+ * - keys(): the keys from least to most recently used
+ */
+class LRU {
+  constructor(capacity) {
+    this.capacity = capacity;
+    this.map = new Map();
+  }
+
+  get(key) {
+    return this.map.get(key);
+  }
+
+  set(key, value) {
+    this.map.set(key, value);
+    if (this.map.size > this.capacity + 1) {
+      this.map.delete(this.map.keys().next().value);
+    }
+  }
+
+  has(key) {
+    return this.map.has(key);
+  }
+
+  keys() {
+    return [...this.map.keys()];
+  }
+}
+
+module.exports = { LRU };
+==== file test/lru.test.js
+const test = require('node:test');
+const assert = require('node:assert');
+const { LRU } = require('../lib/lru');
+
+test('stores values', () => {
+  const c = new LRU(5);
+  c.set('a', 1);
+  assert.strictEqual(c.get('a'), 1);
+});
+==== hidden test_hidden_lru.test.cjs
+const test = require('node:test');
+const assert = require('node:assert');
+const { LRU } = require('./lib/lru');
+
+test('capacity is respected', () => {
+  const c = new LRU(2);
+  c.set('a', 1);
+  c.set('b', 2);
+  c.set('c', 3);
+  assert.deepStrictEqual(c.keys(), ['b', 'c']);
+  assert.strictEqual(c.size, 2);
+});
+
+test('get refreshes, has and peek do not', () => {
+  const c = new LRU(2);
+  c.set('a', 1);
+  c.set('b', 2);
+  assert.strictEqual(c.get('a'), 1);
+  c.set('c', 3);
+  assert.deepStrictEqual(c.keys(), ['a', 'c']);
+  assert.strictEqual(c.has('a'), true);
+  assert.strictEqual(c.peek('a'), 1);
+  c.set('d', 4);
+  assert.deepStrictEqual(c.keys(), ['c', 'd']);
+});
+
+test('set on an existing key updates and refreshes it', () => {
+  const c = new LRU(2);
+  c.set('a', 1);
+  c.set('b', 2);
+  assert.strictEqual(c.set('a', 10), c);
+  c.set('c', 3);
+  assert.deepStrictEqual(c.keys(), ['a', 'c']);
+  assert.strictEqual(c.get('a'), 10);
+});
+
+test('delete', () => {
+  const c = new LRU(3);
+  c.set('a', 1);
+  assert.strictEqual(c.delete('a'), true);
+  assert.strictEqual(c.delete('a'), false);
+  assert.strictEqual(c.size, 0);
+});
+
+test('missing keys', () => {
+  const c = new LRU(1);
+  assert.strictEqual(c.get('x'), undefined);
+  assert.strictEqual(c.peek('x'), undefined);
+  assert.deepStrictEqual(c.keys(), []);
+});
+
+test('bad capacity', () => {
+  assert.throws(() => new LRU(0), RangeError);
+  assert.throws(() => new LRU(-1), RangeError);
+});
+==== solution lib/lru.js
+'use strict';
+
+/**
+ * An LRU cache holding at most `capacity` entries (capacity must be at least 1, else a RangeError).
+ * - get(key): the value (undefined if absent); marks the key as most recently used
+ * - set(key, value): adds or updates the key and marks it most recently used; when the cache is then too big, the
+ *   least recently used entry is dropped. Returns the cache.
+ * - has(key): true if present; does NOT change recency
+ * - peek(key): the value, without changing recency
+ * - delete(key): removes the key; returns true if it was there
+ * - size: the number of entries (a getter)
+ * - keys(): the keys from least to most recently used
+ */
+class LRU {
+  constructor(capacity) {
+    if (!(capacity >= 1)) throw new RangeError('capacity must be at least 1');
+    this.capacity = capacity;
+    this.map = new Map();
+  }
+
+  get(key) {
+    if (!this.map.has(key)) return undefined;
+    const value = this.map.get(key);
+    this.map.delete(key);
+    this.map.set(key, value);
+    return value;
+  }
+
+  set(key, value) {
+    this.map.delete(key);
+    this.map.set(key, value);
+    while (this.map.size > this.capacity) this.map.delete(this.map.keys().next().value);
+    return this;
+  }
+
+  has(key) {
+    return this.map.has(key);
+  }
+
+  peek(key) {
+    return this.map.get(key);
+  }
+
+  delete(key) {
+    return this.map.delete(key);
+  }
+
+  get size() {
+    return this.map.size;
+  }
+
+  keys() {
+    return [...this.map.keys()];
+  }
+}
+
+module.exports = { LRU };

@@ -1,0 +1,270 @@
+name: py_csv_import
+split: dev
+lang: python
+kind: bugfix
+level: hard
+==== prompt
+Importing customer exports from Excel goes wrong:
+- For a file saved as "CSV UTF-8" every row after the first is reported as a duplicate of the first one, and the first one as "missing email", although the file has an email column.
+- For a file saved as plain "CSV" (Windows-1252), names like "Zoë" come out as "Zo�".
+- Someone also noticed that rows without an email get reported as duplicates of each other.
+Find and fix the causes. The docstrings in the importer package describe the intended behaviour, and the report must match them exactly.
+==== file pyproject.toml
+[project]
+name = "importer"
+version = "1.2.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file importer/__init__.py
+"""Import customer CSV exports: read, clean up, validate, de-duplicate."""
+==== file importer/reader.py
+"""Reading CSV exports."""
+import csv
+import io
+
+
+def decode(data: bytes) -> str:
+    """The text of an export: UTF-8 (with or without a byte-order mark), or Windows-1252 when the bytes aren't valid
+    UTF-8."""
+    return data.decode("utf-8", errors="replace")
+
+
+def sniff_delimiter(first_line: str) -> str:
+    """Excel uses ';' in some locales: whichever of ',', ';' and tab appears most in the header line."""
+    return max([",", ";", "\t"], key=first_line.count)
+
+
+def read_records(path):
+    """Yield (line, fields) for each CSV record, the header first. `line` is the line of the file the record starts
+    on, counting from 1; a quoted field may span several lines."""
+    with open(path, "rb") as f:
+        text = decode(f.read())
+    delimiter = sniff_delimiter(text.split("\n", 1)[0])
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    for number, fields in enumerate(reader, 1):
+        yield number, fields
+==== file importer/normalize.py
+"""Header and value clean-up."""
+
+ALIASES = {"e_mail": "email", "email_address": "email", "e_mail_address": "email", "full_name": "name"}
+
+
+def normalize_header(name: str) -> str:
+    """'  E-mail Address ' -> 'e_mail_address': stripped, lowercased, spaces and dashes become '_'."""
+    return name.strip().lower().replace("-", "_").replace(" ", "_")
+
+
+def canonical(name: str) -> str:
+    """The field name a header stands for ('E-mail' -> 'email', 'Full Name' -> 'name')."""
+    key = normalize_header(name)
+    return ALIASES.get(key, key)
+
+
+def to_record(header, fields) -> dict:
+    """A dict from canonical field names to stripped values; missing trailing fields are ''."""
+    names = [canonical(h) for h in header]
+    values = [f.strip() for f in fields] + [""] * (len(names) - len(fields))
+    return dict(zip(names, values))
+==== file importer/validate.py
+"""Validation rules."""
+import re
+
+EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+REQUIRED = ("email", "name")
+
+
+def problems(record) -> list:
+    """Why a record can't be imported, in this order: 'missing email', 'missing name', 'bad email: <email>'.
+    Empty when the record is fine."""
+    found = [f"missing {field}" for field in REQUIRED if not record.get(field)]
+    email = record.get("email")
+    if email and not EMAIL.match(email):
+        found.append(f"bad email: {email}")
+    return found
+==== file importer/dedupe.py
+"""Finding duplicate customers."""
+
+
+def duplicate_of(records) -> dict:
+    """{index: index of the first record with the same email} for every later record with an email seen before.
+    Emails compare case-insensitively. Records without an email are never duplicates."""
+    first = {}
+    dupes = {}
+    for i, record in enumerate(records):
+        key = record.get("email")
+        if key in first:
+            dupes[i] = first[key]
+        else:
+            first[key] = i
+    return dupes
+==== file importer/run.py
+"""import_file: read, clean up, validate and de-duplicate one export."""
+from dataclasses import dataclass, field
+
+from importer.dedupe import duplicate_of
+from importer.normalize import to_record
+from importer.reader import read_records
+from importer.validate import problems
+
+
+@dataclass
+class Report:
+    imported: list = field(default_factory=list)     # the records (dicts) that were imported
+    invalid: list = field(default_factory=list)      # (line, [problems])
+    duplicates: list = field(default_factory=list)   # (line, line of the first record with that email)
+
+
+def import_file(path) -> Report:
+    """Import one CSV export.
+
+    Records that are blank are skipped. A record whose email was already seen (see dedupe.duplicate_of) is reported
+    as a duplicate of the first one and not checked further. Every other record is validated: invalid ones are
+    reported with their problems, the rest are imported. Lines are the file lines where records start (the header
+    is line 1)."""
+    records = read_records(path)
+    _, header = next(records)
+    rows = [(line, to_record(header, fields)) for line, fields in records if any(f.strip() for f in fields)]
+    report = Report()
+    dupes = duplicate_of([record for _, record in rows])
+    for i, (line, record) in enumerate(rows):
+        if i in dupes:
+            report.duplicates.append((line, rows[dupes[i]][0]))
+            continue
+        found = problems(record)
+        if found:
+            report.invalid.append((line, found))
+        else:
+            report.imported.append(record)
+    return report
+==== file tests/test_import.py
+from importer.run import import_file
+
+
+def test_simple_import(tmp_path):
+    path = tmp_path / "a.csv"
+    path.write_text("email,name\nann@example.com,Ann\nbob@example.com,Bob\nann@example.com,Ann 2\n", encoding="utf-8")
+    report = import_file(path)
+    assert [r["name"] for r in report.imported] == ["Ann", "Bob"]
+    assert report.duplicates == [(4, 2)] and report.invalid == []
+
+
+def test_aliases(tmp_path):
+    path = tmp_path / "b.csv"
+    path.write_text("E-mail,Full Name\nann@example.com,Ann\n", encoding="utf-8")
+    assert import_file(path).imported == [{"email": "ann@example.com", "name": "Ann"}]
+==== hidden test_hidden_import.py
+from importer.dedupe import duplicate_of
+from importer.run import import_file
+
+HEADER = "Email,Full Name,City\r\n"
+
+
+def write(tmp_path, data: bytes, name="export.csv"):
+    path = tmp_path / name
+    path.write_bytes(data)
+    return path
+
+
+def test_excel_utf8_with_a_byte_order_mark(tmp_path):
+    text = HEADER + "ann@example.com,Ann,Oslo\r\nbob@example.com,Bob,Rome\r\n"
+    report = import_file(write(tmp_path, b"\xef\xbb\xbf" + text.encode("utf-8")))
+    assert [r["email"] for r in report.imported] == ["ann@example.com", "bob@example.com"]
+    assert report.invalid == [] and report.duplicates == []
+    assert set(report.imported[0]) == {"email", "name", "city"}
+
+
+def test_windows_1252_export(tmp_path):
+    text = HEADER + "zoe@example.com,Zoë Müller,Zürich\r\n"
+    report = import_file(write(tmp_path, text.encode("cp1252")))
+    assert report.imported[0]["name"] == "Zoë Müller" and report.imported[0]["city"] == "Zürich"
+
+
+def test_utf8_without_a_byte_order_mark_still_works(tmp_path):
+    text = HEADER + "zoe@example.com,Zoë,Zürich\r\n"
+    assert import_file(write(tmp_path, text.encode("utf-8"))).imported[0]["name"] == "Zoë"
+
+
+def test_semicolon_exports(tmp_path):
+    text = "Email;Name\r\nann@example.com;Ann\r\n"
+    report = import_file(write(tmp_path, b"\xef\xbb\xbf" + text.encode("utf-8")))
+    assert report.imported == [{"email": "ann@example.com", "name": "Ann"}]
+
+
+def test_rows_without_an_email_are_invalid_not_duplicates(tmp_path):
+    text = HEADER + ",Ann,Oslo\r\n,Bob,Rome\r\ncy@example.com,Cy,Lima\r\n"
+    report = import_file(write(tmp_path, text.encode("utf-8")))
+    assert report.duplicates == []
+    assert report.invalid == [(2, ["missing email"]), (3, ["missing email"])]
+    assert [r["name"] for r in report.imported] == ["Cy"]
+    assert duplicate_of([{"email": ""}, {"email": ""}, {}, {}]) == {}
+
+
+def test_duplicates_compare_emails_case_insensitively(tmp_path):
+    text = HEADER + "Ann@Example.com,Ann,Oslo\r\nann@example.COM ,Ann B,Oslo\r\nbo@example.com,Bo,Rome\r\n"
+    report = import_file(write(tmp_path, text.encode("utf-8")))
+    assert report.duplicates == [(3, 2)] and [r["name"] for r in report.imported] == ["Ann", "Bo"]
+
+
+def test_line_numbers_follow_the_file(tmp_path):
+    text = (HEADER
+            + 'ann@example.com,Ann,"Main St 1\r\nOslo"\r\n'
+            + "\r\n"
+            + "bad-email,Bob,Rome\r\n"
+            + "ANN@example.com,Ann again,Oslo\r\n"
+            + ",,\r\n"
+            + "cy@example.com,,Lima\r\n")
+    report = import_file(write(tmp_path, text.encode("utf-8")))
+    assert report.invalid == [(5, ["bad email: bad-email"]), (8, ["missing name"])]
+    assert report.duplicates == [(6, 2)]
+    assert len(report.imported) == 1 and "Main St 1" in report.imported[0]["city"]
+    assert "Oslo" in report.imported[0]["city"]
+==== solution importer/reader.py
+"""Reading CSV exports."""
+import csv
+import io
+
+
+def decode(data: bytes) -> str:
+    """The text of an export: UTF-8 (with or without a byte-order mark), or Windows-1252 when the bytes aren't valid
+    UTF-8."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+def sniff_delimiter(first_line: str) -> str:
+    """Excel uses ';' in some locales: whichever of ',', ';' and tab appears most in the header line."""
+    return max([",", ";", "\t"], key=first_line.count)
+
+
+def read_records(path):
+    """Yield (line, fields) for each CSV record, the header first. `line` is the line of the file the record starts
+    on, counting from 1; a quoted field may span several lines."""
+    with open(path, "rb") as f:
+        text = decode(f.read())
+    delimiter = sniff_delimiter(text.split("\n", 1)[0])
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    start = 1
+    for fields in reader:
+        yield start, fields
+        start = reader.line_num + 1
+==== solution importer/dedupe.py
+"""Finding duplicate customers."""
+
+
+def duplicate_of(records) -> dict:
+    """{index: index of the first record with the same email} for every later record with an email seen before.
+    Emails compare case-insensitively. Records without an email are never duplicates."""
+    first = {}
+    dupes = {}
+    for i, record in enumerate(records):
+        key = (record.get("email") or "").strip().casefold()
+        if not key:
+            continue
+        if key in first:
+            dupes[i] = first[key]
+        else:
+            first[key] = i
+    return dupes

@@ -1,0 +1,7 @@
+openai
+httpx
+python-dotenv
+trafilatura
+rich
+playwright
+jsbeautifier

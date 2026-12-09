@@ -1,0 +1,224 @@
+name: py_user_validation
+split: dev
+lang: python
+kind: feature
+==== prompt
+Finish payload validation for POST /users. validate() in app/validation.py only checks required fields so far; implement every rule its docstring lists. create_user (app/handlers.py) must also return 409 when the email is already registered, comparing emails case-insensitively, as its docstring says. Keep app.handlers.store as the module-level store the handler uses. Add tests.
+==== file pyproject.toml
+[project]
+name = "users-app"
+version = "0.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file app/__init__.py
+==== file app/db.py
+"""In-memory user store."""
+
+
+class UserStore:
+    def __init__(self):
+        self._users = {}
+        self._next_id = 1
+
+    def add(self, name: str, email: str) -> dict:
+        user = {"id": self._next_id, "name": name, "email": email}
+        self._users[user["id"]] = user
+        self._next_id += 1
+        return user
+
+    def find_by_email(self, email: str):
+        for user in self._users.values():
+            if user["email"] == email:
+                return user
+        return None
+==== file app/validation.py
+"""Payload validation."""
+
+USER_SCHEMA = {
+    "name": {"type": str, "required": True, "min_length": 1, "max_length": 50},
+    "email": {"type": str, "required": True, "format": "email"},
+    "age": {"type": int, "required": False, "min": 13},
+}
+
+
+def validate(payload: dict, schema: dict) -> list[str]:
+    """Return a list of error messages, empty if the payload is valid.
+
+    Fields are checked in schema order, with at most one message per field: the first of these rules it breaks.
+    - "<field> is required"              a required field is missing (a missing optional field is fine)
+    - "<field> must be <type>"           wrong type: str is "a string", int is "an integer" (True/False are not
+                                         integers)
+    - "<field> is too short"             a string shorter than min_length
+    - "<field> is too long"              a string longer than max_length
+    - "<field> must be an email"         format "email": something@something.something with no spaces
+    - "<field> must be at least <min>"   a number below min
+    Then one "unknown field <field>" for each key that isn't in the schema, in sorted order.
+    """
+    errors = []
+    for field, rule in schema.items():
+        if rule.get("required") and field not in payload:
+            errors.append(f"{field} is required")
+    return errors
+==== file app/handlers.py
+"""HTTP-style handlers: each returns (status, body)."""
+from app.db import UserStore
+from app.validation import USER_SCHEMA, validate
+
+store = UserStore()
+
+
+def create_user(payload: dict) -> tuple[int, dict]:
+    """POST /users. 201 and the new user on success; 400 {"errors": [...]} if the payload is invalid; 409
+    {"errors": ["email already registered"]} if a user with that email exists (compared case-insensitively)."""
+    errors = validate(payload, USER_SCHEMA)
+    if errors:
+        return 400, {"errors": errors}
+    user = store.add(payload["name"], payload["email"])
+    return 201, user
+==== file tests/test_handlers.py
+from app.handlers import create_user
+
+
+def test_create():
+    status, body = create_user({"name": "Ada", "email": "ada@example.com"})
+    assert status == 201 and body["name"] == "Ada"
+==== hidden test_hidden_validation.py
+import pytest
+
+from app import handlers
+from app.db import UserStore
+from app.validation import USER_SCHEMA, validate
+
+
+@pytest.fixture(autouse=True)
+def fresh_store():
+    handlers.store = UserStore()
+
+
+def test_valid():
+    assert validate({"name": "Ada", "email": "ada@example.com", "age": 36}, USER_SCHEMA) == []
+    assert validate({"name": "Ada", "email": "ada@example.com"}, USER_SCHEMA) == []
+
+
+def test_required_and_types():
+    assert validate({}, USER_SCHEMA) == ["name is required", "email is required"]
+    assert validate({"name": 5, "email": "a@b.co", "age": "x"}, USER_SCHEMA) == ["name must be a string",
+                                                                              "age must be an integer"]
+    assert validate({"name": "A", "email": "a@b.co", "age": True}, USER_SCHEMA) == ["age must be an integer"]
+
+
+def test_lengths_and_minimum():
+    assert validate({"name": "", "email": "a@b.co"}, USER_SCHEMA) == ["name is too short"]
+    assert validate({"name": "x" * 51, "email": "a@b.co"}, USER_SCHEMA) == ["name is too long"]
+    assert validate({"name": "x" * 50, "email": "a@b.co", "age": 12}, USER_SCHEMA) == ["age must be at least 13"]
+
+
+@pytest.mark.parametrize("email", ["plain", "a@b", "a b@c.de", "@b.co", "a@.co", "a@b."])
+def test_bad_emails(email):
+    assert validate({"name": "A", "email": email}, USER_SCHEMA) == ["email must be an email"]
+
+
+def test_unknown_fields_come_last_sorted():
+    assert validate({"name": "A", "email": "a@b.co", "zeta": 1, "alpha": 2}, USER_SCHEMA) == [
+        "unknown field alpha", "unknown field zeta"]
+
+
+def test_handler_statuses():
+    status, body = handlers.create_user({"name": "Ada", "email": "Ada@Example.com"})
+    assert status == 201 and body["id"] == 1
+    status, body = handlers.create_user({"name": "Eve", "email": "ada@example.COM"})
+    assert status == 409 and body == {"errors": ["email already registered"]}
+    status, body = handlers.create_user({"name": ""})
+    assert status == 400 and body["errors"] == ["name is too short", "email is required"]
+==== solution app/validation.py
+"""Payload validation."""
+import re
+
+USER_SCHEMA = {
+    "name": {"type": str, "required": True, "min_length": 1, "max_length": 50},
+    "email": {"type": str, "required": True, "format": "email"},
+    "age": {"type": int, "required": False, "min": 13},
+}
+EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+TYPE_NAMES = {str: "a string", int: "an integer"}
+
+
+def _problem(field, value, rule):
+    kind = rule.get("type")
+    if kind is not None and (not isinstance(value, kind) or (kind is int and isinstance(value, bool))):
+        return f"{field} must be {TYPE_NAMES.get(kind, kind.__name__)}"
+    if isinstance(value, str):
+        if "min_length" in rule and len(value) < rule["min_length"]:
+            return f"{field} is too short"
+        if "max_length" in rule and len(value) > rule["max_length"]:
+            return f"{field} is too long"
+        if rule.get("format") == "email" and not EMAIL.match(value):
+            return f"{field} must be an email"
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and "min" in rule and value < rule["min"]:
+        return f"{field} must be at least {rule['min']}"
+    return None
+
+
+def validate(payload: dict, schema: dict) -> list[str]:
+    """Return a list of error messages, empty if the payload is valid.
+
+    Fields are checked in schema order, with at most one message per field: the first of these rules it breaks.
+    - "<field> is required"              a required field is missing (a missing optional field is fine)
+    - "<field> must be <type>"           wrong type: str is "a string", int is "an integer" (True/False are not
+                                         integers)
+    - "<field> is too short"             a string shorter than min_length
+    - "<field> is too long"              a string longer than max_length
+    - "<field> must be an email"         format "email": something@something.something with no spaces
+    - "<field> must be at least <min>"   a number below min
+    Then one "unknown field <field>" for each key that isn't in the schema, in sorted order.
+    """
+    errors = []
+    for field, rule in schema.items():
+        if field not in payload:
+            if rule.get("required"):
+                errors.append(f"{field} is required")
+            continue
+        problem = _problem(field, payload[field], rule)
+        if problem:
+            errors.append(problem)
+    errors += [f"unknown field {key}" for key in sorted(payload) if key not in schema]
+    return errors
+==== solution app/db.py
+"""In-memory user store."""
+
+
+class UserStore:
+    def __init__(self):
+        self._users = {}
+        self._next_id = 1
+
+    def add(self, name: str, email: str) -> dict:
+        user = {"id": self._next_id, "name": name, "email": email}
+        self._users[user["id"]] = user
+        self._next_id += 1
+        return user
+
+    def find_by_email(self, email: str):
+        for user in self._users.values():
+            if user["email"].lower() == email.lower():
+                return user
+        return None
+==== solution app/handlers.py
+"""HTTP-style handlers: each returns (status, body)."""
+from app.db import UserStore
+from app.validation import USER_SCHEMA, validate
+
+store = UserStore()
+
+
+def create_user(payload: dict) -> tuple[int, dict]:
+    """POST /users. 201 and the new user on success; 400 {"errors": [...]} if the payload is invalid; 409
+    {"errors": ["email already registered"]} if a user with that email exists (compared case-insensitively)."""
+    errors = validate(payload, USER_SCHEMA)
+    if errors:
+        return 400, {"errors": errors}
+    if store.find_by_email(payload["email"]) is not None:
+        return 409, {"errors": ["email already registered"]}
+    user = store.add(payload["name"], payload["email"])
+    return 201, user

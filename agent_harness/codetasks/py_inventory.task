@@ -1,0 +1,151 @@
+name: py_inventory
+split: holdout
+lang: python
+kind: bugfix
+==== prompt
+The inventory module double-sells stock: reserve() ignores units that are already reserved, release() lets reservations go negative, and place_order() leaves earlier lines reserved when a later line fails. Fix them so each function does what its docstring says, add an available(sku) method (units on hand minus units reserved), and add tests.
+==== file pyproject.toml
+[project]
+name = "inventory"
+version = "0.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file inventory/__init__.py
+==== file inventory/stock.py
+"""Stock levels and reservations."""
+
+
+class OutOfStock(Exception):
+    pass
+
+
+class Stock:
+    def __init__(self, levels: dict[str, int]):
+        self.levels = dict(levels)      # sku -> units on hand
+        self.reserved = {}              # sku -> units reserved for open orders
+
+    def reserve(self, sku: str, qty: int) -> None:
+        """Reserve qty units of sku. Raises ValueError if qty < 1, KeyError for an unknown sku, and OutOfStock if
+        fewer than qty units are available (on hand minus already reserved)."""
+        if self.levels[sku] < qty:
+            raise OutOfStock(sku)
+        self.reserved[sku] = self.reserved.get(sku, 0) + qty
+
+    def release(self, sku: str, qty: int) -> None:
+        """Give back qty reserved units of sku. Raises ValueError if that is more than is reserved."""
+        self.reserved[sku] = self.reserved.get(sku, 0) - qty
+==== file inventory/orders.py
+"""Placing orders against stock."""
+from inventory.stock import Stock
+
+
+def place_order(stock: Stock, lines: dict[str, int]) -> None:
+    """Reserve every line of an order ({sku: qty}). All or nothing: if any line can't be reserved, nothing stays
+    reserved for this order and the error from that line is raised."""
+    for sku, qty in lines.items():
+        stock.reserve(sku, qty)
+==== file tests/test_stock.py
+from inventory.stock import Stock
+
+
+def test_reserve():
+    s = Stock({"a": 5})
+    s.reserve("a", 2)
+    assert s.reserved["a"] == 2
+==== hidden test_hidden_inventory.py
+import pytest
+
+from inventory.orders import place_order
+from inventory.stock import OutOfStock, Stock
+
+
+def test_reserve_counts_existing_reservations():
+    s = Stock({"a": 5})
+    s.reserve("a", 3)
+    with pytest.raises(OutOfStock):
+        s.reserve("a", 3)
+    s.reserve("a", 2)
+    assert s.available("a") == 0
+
+
+def test_reserve_validation():
+    s = Stock({"a": 5})
+    with pytest.raises(ValueError):
+        s.reserve("a", 0)
+    with pytest.raises(KeyError):
+        s.reserve("zzz", 1)
+
+
+def test_release():
+    s = Stock({"a": 5})
+    s.reserve("a", 2)
+    s.release("a", 1)
+    assert s.available("a") == 4
+    with pytest.raises(ValueError):
+        s.release("a", 2)
+    assert s.available("a") == 4
+
+
+def test_order_is_all_or_nothing():
+    s = Stock({"a": 5, "b": 1})
+    with pytest.raises(OutOfStock):
+        place_order(s, {"a": 2, "b": 2})
+    assert s.available("a") == 5 and s.available("b") == 1
+    place_order(s, {"a": 2, "b": 1})
+    assert s.available("a") == 3 and s.available("b") == 0
+
+
+def test_an_unknown_sku_rolls_the_order_back():
+    s = Stock({"a": 5})
+    with pytest.raises(KeyError):
+        place_order(s, {"a": 1, "nope": 1})
+    assert s.available("a") == 5
+==== solution inventory/stock.py
+"""Stock levels and reservations."""
+
+
+class OutOfStock(Exception):
+    pass
+
+
+class Stock:
+    def __init__(self, levels: dict[str, int]):
+        self.levels = dict(levels)      # sku -> units on hand
+        self.reserved = {}              # sku -> units reserved for open orders
+
+    def available(self, sku: str) -> int:
+        return self.levels[sku] - self.reserved.get(sku, 0)
+
+    def reserve(self, sku: str, qty: int) -> None:
+        """Reserve qty units of sku. Raises ValueError if qty < 1, KeyError for an unknown sku, and OutOfStock if
+        fewer than qty units are available (on hand minus already reserved)."""
+        if qty < 1:
+            raise ValueError("qty must be at least 1")
+        if self.available(sku) < qty:
+            raise OutOfStock(sku)
+        self.reserved[sku] = self.reserved.get(sku, 0) + qty
+
+    def release(self, sku: str, qty: int) -> None:
+        """Give back qty reserved units of sku. Raises ValueError if that is more than is reserved."""
+        held = self.reserved.get(sku, 0)
+        if qty > held:
+            raise ValueError(f"only {held} units of {sku} are reserved")
+        self.reserved[sku] = held - qty
+==== solution inventory/orders.py
+"""Placing orders against stock."""
+from inventory.stock import Stock
+
+
+def place_order(stock: Stock, lines: dict[str, int]) -> None:
+    """Reserve every line of an order ({sku: qty}). All or nothing: if any line can't be reserved, nothing stays
+    reserved for this order and the error from that line is raised."""
+    done = []
+    try:
+        for sku, qty in lines.items():
+            stock.reserve(sku, qty)
+            done.append((sku, qty))
+    except Exception:
+        for sku, qty in reversed(done):
+            stock.release(sku, qty)
+        raise

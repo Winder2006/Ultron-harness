@@ -1,0 +1,613 @@
+name: py_notes_tags
+split: dev
+lang: python
+kind: feature
+level: hard
+==== prompt
+Add tags to the notes CLI.
+- `notes tag add ID TAG...` and `notes tag remove ID TAG...` add or remove tags on a note. Adding a tag the note already has, or removing one it doesn't have, does nothing.
+- `notes tag list` prints every tag in use with the number of notes that have it, one per line as `TAG COUNT` (for example `home 2`), sorted by tag.
+- `notes list --tag TAG` lists only the notes with that tag. The option can be repeated; then a note needs all the given tags.
+- `notes add` gets a repeatable `--tag TAG` option.
+- `notes show ID` prints a line `tags: a, b` (sorted) right after the first line, only when the note has tags.
+- Tags are case-insensitive: they are stored stripped and lowercased. A tag can't be empty or contain whitespace or commas; that is a user error, reported the way the CLI reports its other errors. A command that fails changes nothing.
+- In the notes file, each note gets a "tags" list (sorted). Files are written as format version 2 from now on, and existing version 1 files (no tags) must keep working.
+Build it the way the existing commands are built.
+==== file pyproject.toml
+[project]
+name = "notes"
+version = "1.4.0"
+
+[project.scripts]
+notes = "notes.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file README.md
+# notes
+
+A tiny note-taking CLI. Notes live in one JSON file (`--file`, or $NOTES_FILE, default ~/.notes.json).
+
+    notes add TITLE [BODY]
+    notes list [--search TEXT]
+    notes show ID
+    notes delete ID
+
+Errors (an unknown note, an empty title...) are printed as `error: ...` on stderr and the exit status is 1.
+
+## Code layout
+
+- notes/cli.py: argument parsing and error handling. It builds one sub-command per entry in COMMANDS.
+- notes/commands/: one module per command. A command is a Command subclass registered with @command.
+- notes/store.py: the notes file (atomic writes).
+- notes/fmt.py: how a note is shown in one line.
+==== file notes/__init__.py
+"""A tiny note-taking CLI."""
+==== file notes/errors.py
+class NotesError(Exception):
+    """A user error: the CLI prints `error: <message>` on stderr and exits with status 1."""
+
+
+class NotFound(NotesError):
+    def __init__(self, note_id):
+        super().__init__(f"no note {note_id}")
+        self.note_id = note_id
+==== file notes/store.py
+"""The notes file: JSON, written atomically (a temporary file, then a rename).
+
+Format version 1:
+    {"version": 1, "next_id": 3, "notes": [{"id": 1, "title": "...", "body": "...", "created": "2026-01-05"}]}
+"""
+import json
+import os
+import tempfile
+from dataclasses import asdict, dataclass
+from datetime import date
+
+from notes.errors import NotesError, NotFound
+
+VERSION = 1
+
+
+@dataclass
+class Note:
+    id: int
+    title: str
+    body: str = ""
+    created: str = ""
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+        self.next_id = 1
+        self.notes: dict[int, Note] = {}
+        self.load()
+
+    def load(self):
+        if not os.path.exists(self.path):
+            return
+        with open(self.path, encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("version") != VERSION:
+            raise NotesError(f"{self.path}: unsupported notes file version {data.get('version')!r}")
+        self.next_id = data["next_id"]
+        self.notes = {n["id"]: Note(**n) for n in data["notes"]}
+
+    def save(self):
+        data = {"version": VERSION, "next_id": self.next_id, "notes": [asdict(n) for n in self.all()]}
+        folder = os.path.dirname(os.path.abspath(self.path))
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".notes-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, self.path)
+
+    def add(self, title, body="", today=None) -> Note:
+        note = Note(self.next_id, title, body, (today or date.today()).isoformat())
+        self.notes[note.id] = note
+        self.next_id += 1
+        return note
+
+    def get(self, note_id) -> Note:
+        try:
+            return self.notes[int(note_id)]
+        except (KeyError, ValueError):
+            raise NotFound(note_id) from None
+
+    def delete(self, note_id):
+        del self.notes[self.get(note_id).id]
+
+    def all(self) -> list[Note]:
+        return [self.notes[k] for k in sorted(self.notes)]
+==== file notes/fmt.py
+"""How notes are shown."""
+
+
+def note_line(note) -> str:
+    """'#3  Title  (2026-01-05)'"""
+    return f"#{note.id}  {note.title}  ({note.created})"
+==== file notes/commands/__init__.py
+"""Sub-commands. Each is a Command subclass registered with @command; cli.py builds the parser from COMMANDS."""
+
+COMMANDS = {}
+
+
+class Command:
+    name = ""
+    help = ""
+
+    def configure(self, parser):
+        """Add this command's arguments to its argparse sub-parser."""
+
+    def run(self, args, store, out) -> int:
+        """Do the work and print to `out`. Raise NotesError for user errors (before changing anything), and call
+        store.save() after a change."""
+        raise NotImplementedError
+
+
+def command(name, help):
+    def register(cls):
+        cls.name, cls.help = name, help
+        COMMANDS[name] = cls()
+        return cls
+    return register
+
+
+from notes.commands import add, delete, listing, show  # noqa: E402,F401  (importing registers the commands)
+==== file notes/commands/add.py
+from notes.commands import Command, command
+from notes.errors import NotesError
+from notes.fmt import note_line
+
+
+@command("add", "add a note")
+class Add(Command):
+    def configure(self, parser):
+        parser.add_argument("title")
+        parser.add_argument("body", nargs="?", default="")
+
+    def run(self, args, store, out):
+        title = args.title.strip()
+        if not title:
+            raise NotesError("the title can't be empty")
+        note = store.add(title, args.body)
+        store.save()
+        print(f"added {note_line(note)}", file=out)
+        return 0
+==== file notes/commands/listing.py
+from notes.commands import Command, command
+from notes.fmt import note_line
+
+
+@command("list", "list notes")
+class List(Command):
+    def configure(self, parser):
+        parser.add_argument("--search", help="only notes whose title or body contains this text (any case)")
+
+    def run(self, args, store, out):
+        notes = store.all()
+        if args.search:
+            needle = args.search.lower()
+            notes = [n for n in notes if needle in n.title.lower() or needle in n.body.lower()]
+        for note in notes:
+            print(note_line(note), file=out)
+        if not notes:
+            print("no notes", file=out)
+        return 0
+==== file notes/commands/show.py
+from notes.commands import Command, command
+from notes.fmt import note_line
+
+
+@command("show", "show one note")
+class Show(Command):
+    def configure(self, parser):
+        parser.add_argument("id")
+
+    def run(self, args, store, out):
+        note = store.get(args.id)
+        print(note_line(note), file=out)
+        if note.body:
+            print("", file=out)
+            print(note.body, file=out)
+        return 0
+==== file notes/commands/delete.py
+from notes.commands import Command, command
+
+
+@command("delete", "delete a note")
+class Delete(Command):
+    def configure(self, parser):
+        parser.add_argument("id")
+
+    def run(self, args, store, out):
+        note = store.get(args.id)
+        store.delete(note.id)
+        store.save()
+        print(f"deleted #{note.id}", file=out)
+        return 0
+==== file notes/cli.py
+"""notes [--file PATH] COMMAND ...   (see README.md)"""
+import argparse
+import os
+import sys
+
+from notes.commands import COMMANDS
+from notes.errors import NotesError
+from notes.store import Store
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog="notes")
+    parser.add_argument("--file", default=os.environ.get("NOTES_FILE", os.path.expanduser("~/.notes.json")))
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name, cmd in COMMANDS.items():
+        cmd.configure(sub.add_parser(name, help=cmd.help))
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        store = Store(args.file)
+        return COMMANDS[args.command].run(args, store, sys.stdout) or 0
+    except NotesError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+==== file tests/test_cli.py
+import json
+
+from notes.cli import main
+
+
+def run(tmp_path, capsys, *argv):
+    code = main(["--file", str(tmp_path / "notes.json"), *argv])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_add_list_show_delete(tmp_path, capsys):
+    assert run(tmp_path, capsys, "add", "Groceries", "milk, eggs")[0] == 0
+    run(tmp_path, capsys, "add", "Call Bob")
+    code, out, _ = run(tmp_path, capsys, "list")
+    assert code == 0 and [line.split("  ")[:2] for line in out.splitlines()] == [["#1", "Groceries"], ["#2", "Call Bob"]]
+    out = run(tmp_path, capsys, "show", "1")[1].splitlines()
+    assert out[0].startswith("#1  Groceries") and out[-1] == "milk, eggs"
+    assert run(tmp_path, capsys, "delete", "2")[1] == "deleted #2\n"
+
+
+def test_errors(tmp_path, capsys):
+    assert run(tmp_path, capsys, "show", "7") == (1, "", "error: no note 7\n")
+
+
+def test_file_format(tmp_path, capsys):
+    run(tmp_path, capsys, "add", "A")
+    data = json.loads((tmp_path / "notes.json").read_text())
+    assert data["next_id"] == 2 and data["notes"][0]["title"] == "A"
+==== hidden test_hidden_tags.py
+import json
+
+import pytest
+
+from notes.cli import main
+
+V1 = {"version": 1, "next_id": 3, "notes": [
+    {"id": 1, "title": "Groceries", "body": "milk", "created": "2026-01-05"},
+    {"id": 2, "title": "Call Bob", "body": "", "created": "2026-01-06"}]}
+
+
+@pytest.fixture
+def notes(tmp_path, capsys):
+    path = tmp_path / "notes.json"
+    path.write_text(json.dumps(V1))
+
+    def run(*argv):
+        code = main(["--file", str(path), *argv])
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+    run.path = path
+    return run
+
+
+def test_old_files_still_load_and_are_upgraded_on_write(notes):
+    code, out, _ = notes("list")
+    assert code == 0 and "#1  Groceries" in out and "#2  Call Bob" in out
+    assert notes("tag", "add", "1", "food")[0] == 0
+    data = json.loads(notes.path.read_text())
+    assert data["version"] == 2 and data["next_id"] == 3
+    assert {n["id"]: n["tags"] for n in data["notes"]} == {1: ["food"], 2: []}
+
+
+def test_tags_are_normalised_and_unique(notes):
+    assert notes("tag", "add", "1", "Food", " food ", "URGENT")[0] == 0
+    assert notes("tag", "add", "1", "food")[0] == 0
+    out = notes("show", "1")[1].splitlines()
+    assert out[:2] == ["#1  Groceries  (2026-01-05)", "tags: food, urgent"] and out[-1] == "milk"
+    assert json.loads(notes.path.read_text())["notes"][0]["tags"] == ["food", "urgent"]
+
+
+def test_show_without_tags_has_no_tags_line(notes):
+    assert notes("show", "2")[1] == "#2  Call Bob  (2026-01-06)\n"
+
+
+def test_remove(notes):
+    notes("tag", "add", "1", "a", "b")
+    assert notes("tag", "remove", "1", "A", "zzz")[0] == 0
+    assert notes("show", "1")[1].splitlines()[1] == "tags: b"
+
+
+def test_list_filters_by_all_the_given_tags(notes):
+    notes("tag", "add", "1", "food", "home")
+    notes("tag", "add", "2", "home")
+    assert notes("list", "--tag", "HOME")[1].count("#") == 2
+    out = notes("list", "--tag", "home", "--tag", "food")[1]
+    assert "#1" in out and "#2" not in out
+    assert notes("list", "--tag", "nope")[1] == "no notes\n"
+
+
+def test_tag_list_counts(notes):
+    notes("tag", "add", "1", "food", "home")
+    notes("tag", "add", "2", "home")
+    assert notes("tag", "list") == (0, "food 1\nhome 2\n", "")
+
+
+def test_add_with_tags(notes):
+    assert notes("add", "Plan trip", "--tag", "Travel", "--tag", "todo")[0] == 0
+    assert notes("show", "3")[1].splitlines()[1] == "tags: todo, travel"
+    assert notes("list", "--tag", "travel")[1].startswith("#3  Plan trip")
+
+
+def test_errors_follow_the_cli_convention_and_change_nothing(notes):
+    before = notes.path.read_text()
+    assert notes("tag", "add", "9", "x") == (1, "", "error: no note 9\n")
+    code, out, err = notes("tag", "add", "1", "good", "bad tag")
+    assert code == 1 and out == "" and err.startswith("error: ")
+    code, out, err = notes("tag", "add", "1", "a,b")
+    assert code == 1 and out == "" and err.startswith("error: ")
+    code, out, err = notes("add", "X", "--tag", "   ")
+    assert code == 1 and out == "" and err.startswith("error: ")
+    assert notes.path.read_text() == before
+    assert "tags" not in notes("show", "1")[1]
+==== solution notes/store.py
+"""The notes file: JSON, written atomically (a temporary file, then a rename).
+
+Format version 2 (version 1 files have no "tags" and are still read):
+    {"version": 2, "next_id": 3, "notes": [{"id": 1, "title": "...", "body": "...", "created": "2026-01-05",
+                                            "tags": ["food"]}]}
+"""
+import json
+import os
+import tempfile
+from dataclasses import asdict, dataclass, field
+from datetime import date
+
+from notes.errors import NotesError, NotFound
+
+VERSION = 2
+READABLE_VERSIONS = (1, 2)
+
+
+@dataclass
+class Note:
+    id: int
+    title: str
+    body: str = ""
+    created: str = ""
+    tags: list = field(default_factory=list)
+
+
+class Store:
+    def __init__(self, path):
+        self.path = path
+        self.next_id = 1
+        self.notes: dict[int, Note] = {}
+        self.load()
+
+    def load(self):
+        if not os.path.exists(self.path):
+            return
+        with open(self.path, encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("version") not in READABLE_VERSIONS:
+            raise NotesError(f"{self.path}: unsupported notes file version {data.get('version')!r}")
+        self.next_id = data["next_id"]
+        self.notes = {n["id"]: Note(**{**n, "tags": sorted(n.get("tags", []))}) for n in data["notes"]}
+
+    def save(self):
+        notes = [{**asdict(n), "tags": sorted(set(n.tags))} for n in self.all()]
+        data = {"version": VERSION, "next_id": self.next_id, "notes": notes}
+        folder = os.path.dirname(os.path.abspath(self.path))
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".notes-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, self.path)
+
+    def add(self, title, body="", today=None, tags=()) -> Note:
+        note = Note(self.next_id, title, body, (today or date.today()).isoformat(), sorted(set(tags)))
+        self.notes[note.id] = note
+        self.next_id += 1
+        return note
+
+    def get(self, note_id) -> Note:
+        try:
+            return self.notes[int(note_id)]
+        except (KeyError, ValueError):
+            raise NotFound(note_id) from None
+
+    def delete(self, note_id):
+        del self.notes[self.get(note_id).id]
+
+    def all(self) -> list[Note]:
+        return [self.notes[k] for k in sorted(self.notes)]
+==== solution notes/tags.py
+"""Tag rules: stored stripped and lowercased; never empty, no whitespace, no commas."""
+from notes.errors import NotesError
+
+
+def normalise(tag: str) -> str:
+    clean = tag.strip().lower()
+    if not clean or any(ch.isspace() or ch == "," for ch in clean):
+        raise NotesError(f"invalid tag {tag!r}: a tag can't be empty or contain whitespace or commas")
+    return clean
+
+
+def normalise_all(tags) -> list[str]:
+    """Every tag normalised (raising NotesError for the first bad one), sorted, without repeats."""
+    return sorted({normalise(t) for t in tags})
+==== solution notes/commands/__init__.py
+"""Sub-commands. Each is a Command subclass registered with @command; cli.py builds the parser from COMMANDS."""
+
+COMMANDS = {}
+
+
+class Command:
+    name = ""
+    help = ""
+
+    def configure(self, parser):
+        """Add this command's arguments to its argparse sub-parser."""
+
+    def run(self, args, store, out) -> int:
+        """Do the work and print to `out`. Raise NotesError for user errors (before changing anything), and call
+        store.save() after a change."""
+        raise NotImplementedError
+
+
+def command(name, help):
+    def register(cls):
+        cls.name, cls.help = name, help
+        COMMANDS[name] = cls()
+        return cls
+    return register
+
+
+from notes.commands import add, delete, listing, show, tag  # noqa: E402,F401  (importing registers the commands)
+==== solution notes/commands/add.py
+from notes.commands import Command, command
+from notes.errors import NotesError
+from notes.fmt import note_line
+from notes.tags import normalise_all
+
+
+@command("add", "add a note")
+class Add(Command):
+    def configure(self, parser):
+        parser.add_argument("title")
+        parser.add_argument("body", nargs="?", default="")
+        parser.add_argument("--tag", action="append", default=[], help="tag the note (repeatable)")
+
+    def run(self, args, store, out):
+        title = args.title.strip()
+        if not title:
+            raise NotesError("the title can't be empty")
+        tags = normalise_all(args.tag)
+        note = store.add(title, args.body, tags=tags)
+        store.save()
+        print(f"added {note_line(note)}", file=out)
+        return 0
+==== solution notes/commands/listing.py
+from notes.commands import Command, command
+from notes.fmt import note_line
+from notes.tags import normalise_all
+
+
+@command("list", "list notes")
+class List(Command):
+    def configure(self, parser):
+        parser.add_argument("--search", help="only notes whose title or body contains this text (any case)")
+        parser.add_argument("--tag", action="append", default=[],
+                            help="only notes with this tag (repeatable: notes with all of them)")
+
+    def run(self, args, store, out):
+        notes = store.all()
+        if args.search:
+            needle = args.search.lower()
+            notes = [n for n in notes if needle in n.title.lower() or needle in n.body.lower()]
+        if args.tag:
+            wanted = set(normalise_all(args.tag))
+            notes = [n for n in notes if wanted <= set(n.tags)]
+        for note in notes:
+            print(note_line(note), file=out)
+        if not notes:
+            print("no notes", file=out)
+        return 0
+==== solution notes/commands/show.py
+from notes.commands import Command, command
+from notes.fmt import note_line
+
+
+@command("show", "show one note")
+class Show(Command):
+    def configure(self, parser):
+        parser.add_argument("id")
+
+    def run(self, args, store, out):
+        note = store.get(args.id)
+        print(note_line(note), file=out)
+        if note.tags:
+            print(f"tags: {', '.join(sorted(note.tags))}", file=out)
+        if note.body:
+            print("", file=out)
+            print(note.body, file=out)
+        return 0
+==== solution notes/commands/tag.py
+from collections import Counter
+
+from notes.commands import Command, command
+from notes.tags import normalise_all
+
+
+@command("tag", "add, remove or list tags")
+class Tag(Command):
+    def configure(self, parser):
+        sub = parser.add_subparsers(dest="tag_action", required=True)
+        for action in ("add", "remove"):
+            p = sub.add_parser(action, help=f"{action} tags on a note")
+            p.add_argument("id")
+            p.add_argument("tags", nargs="+", metavar="TAG")
+        sub.add_parser("list", help="every tag in use, with how many notes have it")
+
+    def run(self, args, store, out):
+        if args.tag_action == "list":
+            counts = Counter(t for note in store.all() for t in note.tags)
+            for name in sorted(counts):
+                print(f"{name} {counts[name]}", file=out)
+            return 0
+        note = store.get(args.id)
+        tags = set(normalise_all(args.tags))
+        if args.tag_action == "add":
+            note.tags = sorted(set(note.tags) | tags)
+        else:
+            note.tags = sorted(set(note.tags) - tags)
+        store.save()
+        print(f"#{note.id} tags: {', '.join(note.tags) or '(none)'}", file=out)
+        return 0
+==== solution README.md
+# notes
+
+A tiny note-taking CLI. Notes live in one JSON file (`--file`, or $NOTES_FILE, default ~/.notes.json).
+
+    notes add TITLE [BODY] [--tag TAG]...
+    notes list [--search TEXT] [--tag TAG]...
+    notes show ID
+    notes delete ID
+    notes tag add ID TAG...
+    notes tag remove ID TAG...
+    notes tag list
+
+Tags are case-insensitive (stored lowercased) and can't contain whitespace or commas.
+
+Errors (an unknown note, an empty title, a bad tag...) are printed as `error: ...` on stderr and the exit status
+is 1.
+
+## Code layout
+
+- notes/cli.py: argument parsing and error handling. It builds one sub-command per entry in COMMANDS.
+- notes/commands/: one module per command. A command is a Command subclass registered with @command.
+- notes/store.py: the notes file (atomic writes).
+- notes/tags.py: tag rules.
+- notes/fmt.py: how a note is shown in one line.

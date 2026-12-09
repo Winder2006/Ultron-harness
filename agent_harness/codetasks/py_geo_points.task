@@ -1,0 +1,390 @@
+name: py_geo_points
+split: dev
+lang: python
+kind: refactor
+level: hard
+==== prompt
+Move the geo package from loose latitude/longitude numbers to a Point type.
+1. Add geo.Point (also importable as `from geo import Point`): a frozen dataclass with float fields lat and lon. Creating one validates it: lat must be in [-90, 90] and lon in [-180, 180], otherwise ValueError.
+2. distance(a, b, unit="km") takes two Points. unit is "km", "mi" or "m" (metres); anything else is a ValueError.
+3. The old form distance(lat1, lon1, lat2, lon2, unit="km") must keep working for existing callers outside the package, however they call it, and give the same results as before, but it now emits a DeprecationWarning whose message mentions Point.
+4. Every other public function that takes coordinates takes Points instead: route_length(points, unit), legs(points, unit), nearest(origin, places, k) with places as (name, Point) pairs, inside(point, center, radius_km) and filter_inside(points, center, radius_km). Their old forms don't need to keep working.
+5. Nothing in the package itself may trigger the DeprecationWarning, the CLI included. The CLI's output stays the same.
+Keep the results identical to before (same formula and Earth radius), and update the tests.
+==== file pyproject.toml
+[project]
+name = "geo"
+version = "0.9.0"
+
+[project.scripts]
+geo = "geo.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file geo/__init__.py
+"""Great-circle distances, routes, nearest places and geofences."""
+from geo.distance import distance
+from geo.fences import filter_inside, inside
+from geo.nearest import nearest
+from geo.routes import legs, route_length
+
+__all__ = ["distance", "filter_inside", "inside", "legs", "nearest", "route_length"]
+==== file geo/distance.py
+"""Great-circle (haversine) distances."""
+import math
+
+EARTH_RADIUS_KM = 6371.0
+KM_PER_UNIT = {"km": 1.0, "mi": 1.609344}
+
+
+def distance(lat1, lon1, lat2, lon2, unit="km"):
+    """The haversine distance between (lat1, lon1) and (lat2, lon2), given in degrees, in `unit` ("km" or "mi")."""
+    if unit not in KM_PER_UNIT:
+        raise ValueError(f"unknown unit {unit!r}")
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    km = 2 * EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(h)))
+    return km / KM_PER_UNIT[unit]
+==== file geo/routes.py
+"""Routes: lists of (lat, lon) waypoints."""
+from geo.distance import distance
+
+
+def route_length(coords, unit="km"):
+    """The total length of a route through `coords`, a list of (lat, lon) pairs."""
+    return sum(distance(a[0], a[1], b[0], b[1], unit) for a, b in zip(coords, coords[1:]))
+
+
+def legs(coords, unit="km"):
+    """[(index, length)] for each leg of the route."""
+    return [(i, distance(*coords[i], *coords[i + 1], unit=unit)) for i in range(len(coords) - 1)]
+==== file geo/nearest.py
+"""The closest places to a point."""
+import heapq
+
+from geo.distance import distance
+
+
+def nearest(lat, lon, places, k=1):
+    """The k places closest to (lat, lon) as [(name, distance_km)], closest first. places: [(name, lat, lon)]."""
+    scored = ((distance(lat, lon, plat, plon), name) for name, plat, plon in places)
+    return [(name, d) for d, name in heapq.nsmallest(k, scored)]
+==== file geo/fences.py
+"""Circular geofences."""
+from geo.distance import distance
+
+
+def inside(lat, lon, center_lat, center_lon, radius_km):
+    """True when (lat, lon) is within radius_km of the center."""
+    return distance(lat, lon, center_lat, center_lon) <= radius_km
+
+
+def filter_inside(coords, center_lat, center_lon, radius_km):
+    """The (lat, lon) pairs in `coords` that are inside the fence."""
+    return [c for c in coords if inside(c[0], c[1], center_lat, center_lon, radius_km)]
+==== file geo/cli.py
+"""geo dist LAT1 LON1 LAT2 LON2 [--unit km|mi]   |   geo route FILE [--unit km|mi]   (FILE: one 'lat,lon' per line)"""
+import argparse
+import sys
+
+from geo.distance import distance
+from geo.routes import route_length
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="geo")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("dist", help="distance between two points")
+    for name in ("lat1", "lon1", "lat2", "lon2"):
+        d.add_argument(name, type=float)
+    d.add_argument("--unit", default="km", choices=["km", "mi"])
+    r = sub.add_parser("route", help="length of a route")
+    r.add_argument("file")
+    r.add_argument("--unit", default="km", choices=["km", "mi"])
+    args = parser.parse_args(argv)
+    if args.cmd == "dist":
+        value = distance(lat1=args.lat1, lon1=args.lon1, lat2=args.lat2, lon2=args.lon2, unit=args.unit)
+    else:
+        with open(args.file, encoding="utf-8") as f:
+            coords = [tuple(float(x) for x in line.split(",")) for line in f if line.strip()]
+        value = route_length(coords, args.unit)
+    print(f"{value:.3f} {args.unit}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+==== file tests/test_geo.py
+import pytest
+
+from geo.distance import distance
+from geo.fences import inside
+from geo.nearest import nearest
+from geo.routes import route_length
+
+
+def test_distance_paris_london():
+    assert distance(48.8566, 2.3522, 51.5074, -0.1278) == pytest.approx(343.5, abs=0.5)
+
+
+def test_route_length():
+    assert route_length([(0, 0), (0, 1), (0, 2)]) == pytest.approx(2 * distance(0, 0, 0, 1))
+
+
+def test_nearest_and_inside():
+    places = [("far", 10, 10), ("near", 0, 0.5)]
+    assert [name for name, _ in nearest(0, 0, places)] == ["near"]
+    assert inside(0, 0.5, 0, 0, 100) and not inside(10, 10, 0, 0, 100)
+==== hidden test_hidden_points.py
+import dataclasses
+import math
+import warnings
+
+import pytest
+
+import geo
+from geo import Point
+from geo.cli import main
+from geo.distance import distance
+from geo.fences import filter_inside, inside
+from geo.nearest import nearest
+from geo.routes import legs, route_length
+
+P, L, B = (48.8566, 2.3522), (51.5074, -0.1278), (52.52, 13.405)
+
+
+def ref_km(a, b):
+    p1, p2 = math.radians(a[0]), math.radians(b[0])
+    dp, dl = p2 - p1, math.radians(b[1] - a[1])
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * 6371.0 * math.asin(min(1.0, math.sqrt(h)))
+
+
+@pytest.fixture
+def no_deprecations():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        yield
+
+
+def test_point_is_a_frozen_validated_value():
+    p = Point(1.5, 2.5)
+    assert (p.lat, p.lon) == (1.5, 2.5) and p == Point(1.5, 2.5) and hash(p) == hash(Point(1.5, 2.5))
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        p.lat = 3.0
+    for lat, lon in ((90.5, 0), (-91, 0), (0, 180.1), (0, -181)):
+        with pytest.raises(ValueError):
+            Point(lat, lon)
+    assert Point(90, 180) and Point(-90, -180)
+    assert geo.Point is Point
+
+
+def test_distance_with_points(no_deprecations):
+    paris, london = Point(*P), Point(*L)
+    assert distance(paris, london) == pytest.approx(ref_km(P, L))
+    assert distance(paris, london, unit="mi") == pytest.approx(ref_km(P, L) / 1.609344)
+    assert distance(paris, london, unit="m") == pytest.approx(ref_km(P, L) * 1000)
+    assert distance(paris, paris) == 0
+    with pytest.raises(ValueError):
+        distance(paris, london, unit="ft")
+
+
+def test_the_old_form_still_works_but_warns():
+    calls = [(lambda: distance(*P, *L), 1),
+             (lambda: distance(*P, *L, "mi"), 1 / 1.609344),
+             (lambda: distance(lat1=P[0], lon1=P[1], lat2=L[0], lon2=L[1], unit="km"), 1),
+             (lambda: distance(P[0], P[1], L[0], L[1], unit="mi"), 1 / 1.609344)]
+    for call, factor in calls:
+        with pytest.warns(DeprecationWarning, match="Point"):
+            assert call() == pytest.approx(ref_km(P, L) * factor)
+
+
+def test_every_function_takes_points(no_deprecations):
+    paris, london, berlin = Point(*P), Point(*L), Point(*B)
+    route = [paris, london, berlin]
+    assert route_length(route) == pytest.approx(ref_km(P, L) + ref_km(L, B))
+    assert route_length(route, "mi") == pytest.approx((ref_km(P, L) + ref_km(L, B)) / 1.609344)
+    assert [i for i, _ in legs(route, "km")] == [0, 1] and legs(route)[1][1] == pytest.approx(ref_km(L, B))
+    places = [("berlin", berlin), ("london", london)]
+    assert [name for name, _ in nearest(paris, places, k=2)] == ["london", "berlin"]
+    assert nearest(paris, places)[0] == ("london", pytest.approx(ref_km(P, L)))
+    assert inside(london, paris, 400) and not inside(berlin, paris, 400)
+    assert filter_inside(route, paris, 400) == [paris, london]
+
+
+def test_the_cli_works_and_warns_about_nothing(tmp_path, capsys, no_deprecations):
+    assert main(["dist", *map(str, P), *map(str, L)]) == 0
+    assert capsys.readouterr().out == f"{ref_km(P, L):.3f} km\n"
+    path = tmp_path / "route.txt"
+    path.write_text("48.8566,2.3522\n51.5074,-0.1278\n\n52.52,13.405\n")
+    assert main(["route", str(path), "--unit", "mi"]) == 0
+    assert capsys.readouterr().out == f"{(ref_km(P, L) + ref_km(L, B)) / 1.609344:.3f} mi\n"
+==== solution geo/point.py
+"""A position on Earth."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Point:
+    lat: float
+    lon: float
+
+    def __post_init__(self):
+        if not -90 <= self.lat <= 90:
+            raise ValueError(f"latitude {self.lat} is outside -90..90")
+        if not -180 <= self.lon <= 180:
+            raise ValueError(f"longitude {self.lon} is outside -180..180")
+==== solution geo/__init__.py
+"""Great-circle distances, routes, nearest places and geofences."""
+from geo.distance import distance
+from geo.fences import filter_inside, inside
+from geo.nearest import nearest
+from geo.point import Point
+from geo.routes import legs, route_length
+
+__all__ = ["Point", "distance", "filter_inside", "inside", "legs", "nearest", "route_length"]
+==== solution geo/distance.py
+"""Great-circle (haversine) distances."""
+import math
+import warnings
+
+from geo.point import Point
+
+EARTH_RADIUS_KM = 6371.0
+KM_PER_UNIT = {"km": 1.0, "mi": 1.609344, "m": 0.001}
+_OLD_NAMES = ("lat1", "lon1", "lat2", "lon2", "unit")
+
+
+def distance(*args, unit="km", **kwargs):
+    """distance(a, b, unit="km"): the haversine distance between Points a and b in "km", "mi" or "m".
+
+    The old form distance(lat1, lon1, lat2, lon2, unit="km") still works but is deprecated."""
+    if 2 <= len(args) <= 3 and not kwargs and isinstance(args[0], Point) and isinstance(args[1], Point):
+        a, b = args[:2]
+        return _distance(a.lat, a.lon, b.lat, b.lon, args[2] if len(args) == 3 else unit)
+    values = dict(zip(_OLD_NAMES, args))
+    if len(args) > len(_OLD_NAMES):
+        raise TypeError("distance() takes two Points")
+    for key, value in kwargs.items():
+        if key not in _OLD_NAMES[:4] or key in values:
+            raise TypeError(f"distance() got an unexpected or repeated argument {key!r}")
+        values[key] = value
+    missing = [name for name in _OLD_NAMES[:4] if name not in values]
+    if missing:
+        raise TypeError(f"distance() takes two Points (missing {', '.join(missing)})")
+    warnings.warn("distance(lat1, lon1, lat2, lon2) is deprecated; pass two geo.Point values instead",
+                  DeprecationWarning, stacklevel=2)
+    return _distance(values["lat1"], values["lon1"], values["lat2"], values["lon2"], values.get("unit", unit))
+
+
+def _distance(lat1, lon1, lat2, lon2, unit):
+    if unit not in KM_PER_UNIT:
+        raise ValueError(f"unknown unit {unit!r}; use km, mi or m")
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    km = 2 * EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(h)))
+    return km / KM_PER_UNIT[unit]
+==== solution geo/routes.py
+"""Routes: lists of Point waypoints."""
+from geo.distance import distance
+
+
+def route_length(points, unit="km"):
+    """The total length of a route through `points`."""
+    return sum(distance(a, b, unit=unit) for a, b in zip(points, points[1:]))
+
+
+def legs(points, unit="km"):
+    """[(index, length)] for each leg of the route."""
+    return [(i, distance(points[i], points[i + 1], unit=unit)) for i in range(len(points) - 1)]
+==== solution geo/nearest.py
+"""The closest places to a point."""
+import heapq
+
+from geo.distance import distance
+
+
+def nearest(origin, places, k=1):
+    """The k places closest to `origin` as [(name, distance_km)], closest first. places: [(name, Point)]."""
+    scored = ((distance(origin, point), name) for name, point in places)
+    return [(name, d) for d, name in heapq.nsmallest(k, scored)]
+==== solution geo/fences.py
+"""Circular geofences."""
+from geo.distance import distance
+
+
+def inside(point, center, radius_km):
+    """True when `point` is within radius_km of `center`."""
+    return distance(point, center) <= radius_km
+
+
+def filter_inside(points, center, radius_km):
+    """The Points in `points` that are inside the fence."""
+    return [p for p in points if inside(p, center, radius_km)]
+==== solution geo/cli.py
+"""geo dist LAT1 LON1 LAT2 LON2 [--unit km|mi]   |   geo route FILE [--unit km|mi]   (FILE: one 'lat,lon' per line)"""
+import argparse
+import sys
+
+from geo.distance import distance
+from geo.point import Point
+from geo.routes import route_length
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="geo")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("dist", help="distance between two points")
+    for name in ("lat1", "lon1", "lat2", "lon2"):
+        d.add_argument(name, type=float)
+    d.add_argument("--unit", default="km", choices=["km", "mi"])
+    r = sub.add_parser("route", help="length of a route")
+    r.add_argument("file")
+    r.add_argument("--unit", default="km", choices=["km", "mi"])
+    args = parser.parse_args(argv)
+    if args.cmd == "dist":
+        value = distance(Point(args.lat1, args.lon1), Point(args.lat2, args.lon2), unit=args.unit)
+    else:
+        with open(args.file, encoding="utf-8") as f:
+            points = [Point(*(float(x) for x in line.split(","))) for line in f if line.strip()]
+        value = route_length(points, args.unit)
+    print(f"{value:.3f} {args.unit}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+==== solution tests/test_geo.py
+import warnings
+
+import pytest
+
+from geo import Point
+from geo.distance import distance
+from geo.fences import inside
+from geo.nearest import nearest
+from geo.routes import route_length
+
+
+def test_distance_paris_london():
+    assert distance(Point(48.8566, 2.3522), Point(51.5074, -0.1278)) == pytest.approx(343.5, abs=0.5)
+
+
+def test_old_form_warns():
+    with pytest.warns(DeprecationWarning):
+        assert distance(48.8566, 2.3522, 51.5074, -0.1278) == pytest.approx(343.5, abs=0.5)
+
+
+def test_route_length():
+    route = [Point(0, 0), Point(0, 1), Point(0, 2)]
+    assert route_length(route) == pytest.approx(2 * distance(Point(0, 0), Point(0, 1)))
+
+
+def test_nearest_and_inside():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        places = [("far", Point(10, 10)), ("near", Point(0, 0.5))]
+        assert [name for name, _ in nearest(Point(0, 0), places)] == ["near"]
+        assert inside(Point(0, 0.5), Point(0, 0), 100) and not inside(Point(10, 10), Point(0, 0), 100)

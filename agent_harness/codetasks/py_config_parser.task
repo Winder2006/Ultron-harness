@@ -1,0 +1,123 @@
+name: py_config_parser
+split: dev
+lang: python
+kind: bugfix
+protect: tests/test_parser.py
+==== prompt
+parse_config (confparse/parser.py) mangles real config files: a value that contains '=' (like a URL with a query string) gets cut short, a '#' inside a quoted value cuts the value off, and a line without '=' crashes with an IndexError instead of the ValueError the docstring promises. Make it behave exactly as its docstring says. Don't change the existing test file; add new tests in a separate file.
+==== file pyproject.toml
+[project]
+name = "confparse"
+version = "0.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file confparse/__init__.py
+from confparse.parser import parse_config
+
+__all__ = ["parse_config"]
+==== file confparse/parser.py
+"""Parse simple `key = value` configuration text."""
+
+
+def parse_config(text: str) -> dict[str, str]:
+    """Parse `key = value` lines into a dict.
+
+    - Blank lines and lines starting with # or ; (after leading whitespace) are ignored.
+    - Keys and values are stripped of surrounding whitespace. The value is everything after the first '='.
+    - A value may be quoted with "..." or '...'; the quotes are removed and everything inside is kept as is.
+    - An unquoted value ends at an inline comment: a # that follows whitespace.
+    - A line without '=' raises ValueError("line N: expected key = value"), N counting every line from 1.
+    """
+    result = {}
+    for line in text.splitlines():
+        line = line.split("#")[0].strip()
+        if not line or line.startswith(";"):
+            continue
+        key, value = line.split("=")[0], line.split("=")[1]
+        result[key.strip()] = _unquote(value.strip())
+    return result
+
+
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+==== file tests/test_parser.py
+from confparse import parse_config
+
+
+def test_basic():
+    assert parse_config("name = demo\nport = 8080\n") == {"name": "demo", "port": "8080"}
+==== hidden test_hidden_parser.py
+import pytest
+
+from confparse import parse_config
+
+
+def test_equals_in_value():
+    assert parse_config("url = https://x.test/?a=1&b=2\n") == {"url": "https://x.test/?a=1&b=2"}
+
+
+def test_hash_inside_quotes_is_kept():
+    assert parse_config('color = "#ff0000"\nmsg = \'a # b\'\n') == {"color": "#ff0000", "msg": "a # b"}
+
+
+def test_inline_comment_after_unquoted_value():
+    assert parse_config("port = 8080   # the port\n") == {"port": "8080"}
+
+
+def test_hash_without_space_is_part_of_the_value():
+    assert parse_config("channel = irc#main\n") == {"channel": "irc#main"}
+
+
+def test_comments_and_blank_lines():
+    text = "# top comment\n\n; another\n   # indented comment\n  key = value  \n"
+    assert parse_config(text) == {"key": "value"}
+
+
+def test_missing_equals_is_a_value_error_with_the_line_number():
+    with pytest.raises(ValueError, match="line 3"):
+        parse_config("a = 1\n\nnot a pair\n")
+
+
+def test_quoted_value_with_spaces_and_equals():
+    assert parse_config("q = ' a = b '\n") == {"q": " a = b "}
+
+
+def test_basic_still_works():
+    assert parse_config("name = demo\nport = 8080\n") == {"name": "demo", "port": "8080"}
+==== solution confparse/parser.py
+"""Parse simple `key = value` configuration text."""
+
+
+def parse_config(text: str) -> dict[str, str]:
+    """Parse `key = value` lines into a dict.
+
+    - Blank lines and lines starting with # or ; (after leading whitespace) are ignored.
+    - Keys and values are stripped of surrounding whitespace. The value is everything after the first '='.
+    - A value may be quoted with "..." or '...'; the quotes are removed and everything inside is kept as is.
+    - An unquoted value ends at an inline comment: a # that follows whitespace.
+    - A line without '=' raises ValueError("line N: expected key = value"), N counting every line from 1.
+    """
+    result = {}
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            raise ValueError(f"line {number}: expected key = value")
+        result[key.strip()] = _value(value.strip())
+    return result
+
+
+def _value(value: str) -> str:
+    if value[:1] in ("'", '"'):
+        end = value.find(value[0], 1)
+        if end != -1:
+            return value[1:end]
+    for i, ch in enumerate(value):
+        if ch == "#" and i > 0 and value[i - 1] in " \t":
+            return value[:i].rstrip()
+    return value

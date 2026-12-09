@@ -1,0 +1,139 @@
+name: js_async_loader
+split: dev
+lang: js
+kind: refactor
+==== prompt
+Convert src/loader.js and src/stats.js from callbacks to promises. loadAll(paths) should return a Promise of the files' contents (utf8) in the order of paths, reading the files in parallel with node:fs/promises, and reject with the first error. totalLines(paths) should return a Promise of the number of non-empty lines across all the files. The callback versions aren't needed any more (nothing else uses them). Update the tests and add new ones; `npm test` runs them.
+==== file package.json
+{
+  "name": "file-stats",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}
+==== file src/loader.js
+'use strict';
+const fs = require('node:fs');
+
+/** loadAll(paths, callback): read every file (utf8); callback(err, contents) with contents in the order of paths. */
+function loadAll(paths, callback) {
+  const results = [];
+  let pending = paths.length;
+  if (pending === 0) return callback(null, results);
+  paths.forEach((p, i) => {
+    fs.readFile(p, 'utf8', (err, text) => {
+      if (err) return callback(err);
+      results[i] = text;
+      pending -= 1;
+      if (pending === 0) callback(null, results);
+    });
+  });
+}
+
+module.exports = { loadAll };
+==== file src/stats.js
+'use strict';
+const { loadAll } = require('./loader');
+
+/** totalLines(paths, callback): callback(err, n) with the number of non-empty lines across all the files. */
+function totalLines(paths, callback) {
+  loadAll(paths, (err, texts) => {
+    if (err) return callback(err);
+    callback(null, texts.reduce((n, t) => n + t.split('\n').filter(Boolean).length, 0));
+  });
+}
+
+module.exports = { totalLines };
+==== file test/fixture.txt
+hello
+==== file test/loader.test.js
+const test = require('node:test');
+const assert = require('node:assert');
+const path = require('node:path');
+const { loadAll } = require('../src/loader');
+
+test('loads a file', (t, done) => {
+  loadAll([path.join(__dirname, 'fixture.txt')], (err, texts) => {
+    assert.ifError(err);
+    assert.deepStrictEqual(texts, ['hello\n']);
+    done();
+  });
+});
+==== hidden test_hidden_loader.test.cjs
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { loadAll } = require('./src/loader');
+const { totalLines } = require('./src/stats');
+
+function files(contents) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loader-'));
+  return contents.map((text, i) => {
+    const p = path.join(dir, `f${i}.txt`);
+    fs.writeFileSync(p, text);
+    return p;
+  });
+}
+
+test('returns a promise of the contents in order', async () => {
+  const paths = files(['a\n', 'b\nc\n', '']);
+  const pending = loadAll(paths);
+  assert.ok(pending instanceof Promise);
+  assert.deepStrictEqual(await pending, ['a\n', 'b\nc\n', '']);
+});
+
+test('an empty list', async () => {
+  assert.deepStrictEqual(await loadAll([]), []);
+});
+
+test('rejects on a missing file', async () => {
+  const [good] = files(['x']);
+  await assert.rejects(loadAll([good, path.join(path.dirname(good), 'missing.txt')]), { code: 'ENOENT' });
+});
+
+test('totalLines counts non-empty lines', async () => {
+  const paths = files(['a\n\nb\n', 'c', '\n\n']);
+  const pending = totalLines(paths);
+  assert.ok(pending instanceof Promise);
+  assert.strictEqual(await pending, 3);
+});
+
+test('uses fs/promises and no callbacks', () => {
+  const source = fs.readFileSync(path.join(__dirname, 'src', 'loader.js'), 'utf8');
+  assert.match(source, /fs\/promises|\.promises\b/);
+  assert.doesNotMatch(source, /callback/);
+});
+==== solution src/loader.js
+'use strict';
+const fs = require('node:fs/promises');
+
+/** loadAll(paths) -> Promise of every file's contents (utf8), in the order of paths; rejects with the first error. */
+function loadAll(paths) {
+  return Promise.all(paths.map((p) => fs.readFile(p, 'utf8')));
+}
+
+module.exports = { loadAll };
+==== solution src/stats.js
+'use strict';
+const { loadAll } = require('./loader');
+
+/** totalLines(paths) -> Promise of the number of non-empty lines across all the files. */
+async function totalLines(paths) {
+  const texts = await loadAll(paths);
+  return texts.reduce((n, t) => n + t.split('\n').filter(Boolean).length, 0);
+}
+
+module.exports = { totalLines };
+==== solution test/loader.test.js
+const test = require('node:test');
+const assert = require('node:assert');
+const path = require('node:path');
+const { loadAll } = require('../src/loader');
+
+test('loads a file', async () => {
+  assert.deepStrictEqual(await loadAll([path.join(__dirname, 'fixture.txt')]), ['hello\n']);
+});

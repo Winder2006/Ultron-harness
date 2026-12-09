@@ -1,0 +1,186 @@
+name: js_emitter
+split: dev
+lang: js
+kind: feature
+==== prompt
+Extend the Emitter class in lib/emitter.js:
+1. once(event, fn): fn runs at most once, then it is removed. Returns the emitter.
+2. off(event, fn): removes one registration of fn for that event (the earliest one). A listener added with once can also be removed with off by passing the same fn. Removing something that isn't registered does nothing. Returns the emitter.
+3. emit returns true if the event had listeners and false otherwise.
+4. Listeners added or removed while an event is being emitted don't change who is called in that emit; the change applies from the next emit.
+5. listenerCount(event) returns how many listeners the event has.
+Add tests; `npm test` runs them.
+==== file package.json
+{
+  "name": "tiny-emitter",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}
+==== file lib/emitter.js
+'use strict';
+
+/** A small event emitter. */
+class Emitter {
+  constructor() {
+    this.listeners = new Map();
+  }
+
+  /** Call fn(...args) every time `event` is emitted. Returns this, so calls can be chained. */
+  on(event, fn) {
+    if (!this.listeners.has(event)) this.listeners.set(event, []);
+    this.listeners.get(event).push(fn);
+    return this;
+  }
+
+  /** Call every listener of `event` with args, in the order they were added. */
+  emit(event, ...args) {
+    for (const fn of this.listeners.get(event) || []) fn(...args);
+  }
+}
+
+module.exports = { Emitter };
+==== file test/emitter.test.js
+const test = require('node:test');
+const assert = require('node:assert');
+const { Emitter } = require('../lib/emitter');
+
+test('on and emit', () => {
+  const e = new Emitter();
+  const seen = [];
+  e.on('x', (v) => seen.push(v));
+  e.emit('x', 1);
+  assert.deepStrictEqual(seen, [1]);
+});
+==== hidden test_hidden_emitter.test.cjs
+const test = require('node:test');
+const assert = require('node:assert');
+const { Emitter } = require('./lib/emitter');
+
+test('once runs once', () => {
+  const e = new Emitter();
+  let n = 0;
+  assert.strictEqual(e.once('x', () => n++), e);
+  e.emit('x');
+  e.emit('x');
+  assert.strictEqual(n, 1);
+  assert.strictEqual(e.listenerCount('x'), 0);
+});
+
+test('off removes one registration', () => {
+  const e = new Emitter();
+  const calls = [];
+  const f = (v) => calls.push(v);
+  e.on('x', f).on('x', f);
+  assert.strictEqual(e.listenerCount('x'), 2);
+  assert.strictEqual(e.off('x', f), e);
+  e.emit('x', 1);
+  assert.deepStrictEqual(calls, [1]);
+  e.off('x', f);
+  e.off('x', f);
+  e.off('nothing', f);
+  e.emit('x', 2);
+  assert.deepStrictEqual(calls, [1]);
+});
+
+test('off removes a once listener', () => {
+  const e = new Emitter();
+  let n = 0;
+  const f = () => n++;
+  e.once('x', f);
+  e.off('x', f);
+  e.emit('x');
+  assert.strictEqual(n, 0);
+});
+
+test('emit reports whether anyone listened', () => {
+  const e = new Emitter();
+  assert.strictEqual(e.emit('nobody'), false);
+  e.on('x', () => {});
+  assert.strictEqual(e.emit('x'), true);
+});
+
+test('changes during an emit apply from the next emit', () => {
+  const e = new Emitter();
+  const calls = [];
+  const late = () => calls.push('late');
+  const second = () => calls.push('second');
+  e.on('x', () => {
+    calls.push('first');
+    e.on('x', late);
+    e.off('x', second);
+  });
+  e.on('x', second);
+  e.emit('x');
+  assert.deepStrictEqual(calls, ['first', 'second']);
+  calls.length = 0;
+  e.emit('x');
+  assert.deepStrictEqual(calls, ['first', 'late']);
+});
+
+test('arguments and order', () => {
+  const e = new Emitter();
+  const calls = [];
+  e.on('x', (a, b) => calls.push(['1', a, b]));
+  e.once('x', (a, b) => calls.push(['2', a, b]));
+  e.emit('x', 'p', 'q');
+  assert.deepStrictEqual(calls, [['1', 'p', 'q'], ['2', 'p', 'q']]);
+});
+==== solution lib/emitter.js
+'use strict';
+
+/** A small event emitter. */
+class Emitter {
+  constructor() {
+    this.listeners = new Map();
+  }
+
+  _list(event) {
+    if (!this.listeners.has(event)) this.listeners.set(event, []);
+    return this.listeners.get(event);
+  }
+
+  /** Call fn(...args) every time `event` is emitted. Returns this, so calls can be chained. */
+  on(event, fn) {
+    this._list(event).push({ fn, once: false });
+    return this;
+  }
+
+  /** Like on, but fn runs at most once. */
+  once(event, fn) {
+    this._list(event).push({ fn, once: true });
+    return this;
+  }
+
+  /** Remove the earliest registration of fn for event. */
+  off(event, fn) {
+    const list = this.listeners.get(event);
+    if (list) {
+      const i = list.findIndex((entry) => entry.fn === fn);
+      if (i !== -1) list.splice(i, 1);
+    }
+    return this;
+  }
+
+  listenerCount(event) {
+    return (this.listeners.get(event) || []).length;
+  }
+
+  /** Call the listeners registered when the emit starts, in order. True if there were any. */
+  emit(event, ...args) {
+    const list = this.listeners.get(event);
+    if (!list || list.length === 0) return false;
+    for (const entry of [...list]) {
+      if (entry.once) {
+        const i = list.indexOf(entry);
+        if (i !== -1) list.splice(i, 1);
+      }
+      entry.fn(...args);
+    }
+    return true;
+  }
+}
+
+module.exports = { Emitter };

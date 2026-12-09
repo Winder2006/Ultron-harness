@@ -1,0 +1,164 @@
+name: py_cache_ttl
+split: dev
+lang: python
+kind: feature
+==== prompt
+Add expiry to cachelib's Cache (cachelib/store.py). set(key, value, ttl=None) takes a ttl in seconds (None means it never expires). An entry set with a ttl has expired once ttl seconds have passed (at exactly ttl seconds it is gone): get() returns the default for it, `key in cache` is False, and len() doesn't count it. Setting a key again replaces both its value and its ttl. Add purge(), which removes the expired entries and returns how many it removed, and support `key in cache`. Use the clock passed to Cache() (time.monotonic by default) so tests can control time. Add tests.
+==== file pyproject.toml
+[project]
+name = "cachelib"
+version = "0.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file cachelib/__init__.py
+from cachelib.store import Cache
+
+__all__ = ["Cache"]
+==== file cachelib/store.py
+"""An in-memory key-value cache."""
+import time
+
+
+class Cache:
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._data = {}
+
+    def get(self, key, default=None):
+        return self._data.get(key, default)
+
+    def set(self, key, value):
+        self._data[key] = value
+
+    def delete(self, key):
+        self._data.pop(key, None)
+
+    def __len__(self):
+        return len(self._data)
+==== file tests/test_store.py
+from cachelib import Cache
+
+
+def test_set_and_get():
+    c = Cache()
+    c.set("a", 1)
+    assert c.get("a") == 1 and c.get("b", 0) == 0 and len(c) == 1
+==== hidden test_hidden_cache.py
+from cachelib import Cache
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000
+
+    def __call__(self):
+        return self.now
+
+
+def make():
+    clock = Clock()
+    return Cache(clock=clock), clock
+
+
+def test_no_ttl_never_expires():
+    c, clock = make()
+    c.set("a", 1)
+    clock.now += 10**9
+    assert c.get("a") == 1 and "a" in c and len(c) == 1
+
+
+def test_expiry_boundary():
+    c, clock = make()
+    c.set("a", 1, ttl=5)
+    clock.now += 4
+    assert c.get("a") == 1 and "a" in c
+    clock.now += 1
+    assert c.get("a") is None and c.get("a", "gone") == "gone" and "a" not in c
+
+
+def test_len_counts_live_entries():
+    c, clock = make()
+    c.set("a", 1, ttl=1)
+    c.set("b", 2)
+    clock.now += 2
+    assert len(c) == 1
+
+
+def test_setting_again_replaces_the_ttl():
+    c, clock = make()
+    c.set("a", 1, ttl=1)
+    c.set("a", 2)
+    clock.now += 100
+    assert c.get("a") == 2
+    c.set("b", 1)
+    c.set("b", 3, ttl=1)
+    clock.now += 1
+    assert "b" not in c
+
+
+def test_purge():
+    c, clock = make()
+    c.set("a", 1, ttl=1)
+    c.set("b", 2, ttl=10)
+    c.set("c", 3)
+    clock.now += 5
+    assert c.purge() == 1
+    assert c.purge() == 0
+    assert len(c) == 2 and c.get("b") == 2
+
+
+def test_delete_still_works():
+    c, clock = make()
+    c.set("a", 1, ttl=5)
+    c.delete("a")
+    c.delete("missing")
+    assert "a" not in c and len(c) == 0
+
+
+def test_none_is_a_storable_value():
+    c, clock = make()
+    c.set("n", None, ttl=10)
+    assert "n" in c and c.get("n", "default") is None
+==== solution cachelib/store.py
+"""An in-memory key-value cache with optional expiry."""
+import time
+
+
+class Cache:
+    def __init__(self, clock=time.monotonic):
+        self._clock = clock
+        self._data = {}  # key -> (value, expires_at or None)
+
+    def _live(self, key):
+        item = self._data.get(key)
+        if item is None:
+            return None
+        if item[1] is not None and self._clock() >= item[1]:
+            del self._data[key]
+            return None
+        return item
+
+    def get(self, key, default=None):
+        item = self._live(key)
+        return default if item is None else item[0]
+
+    def set(self, key, value, ttl=None):
+        self._data[key] = (value, None if ttl is None else self._clock() + ttl)
+
+    def delete(self, key):
+        self._data.pop(key, None)
+
+    def __contains__(self, key):
+        return self._live(key) is not None
+
+    def purge(self):
+        now = self._clock()
+        dead = [k for k, (_, expires) in self._data.items() if expires is not None and now >= expires]
+        for k in dead:
+            del self._data[k]
+        return len(dead)
+
+    def __len__(self):
+        self.purge()
+        return len(self._data)

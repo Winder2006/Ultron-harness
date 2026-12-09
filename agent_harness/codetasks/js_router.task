@@ -1,0 +1,379 @@
+name: js_router
+split: dev
+lang: js
+kind: feature
+level: hard
+==== prompt
+Finish the router. lib/router.js only matches static paths so far. Implement everything in docs/ROUTING.md (patterns, paths, precedence and results), and update lib/app.js to the new results as that document describes. `npm test` runs the tests; add tests for the rules.
+==== file package.json
+{
+  "name": "tiny-router",
+  "version": "0.2.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test"
+  }
+}
+==== file docs/ROUTING.md
+# Routing rules
+
+`router.add(method, pattern, handler)` registers a route and returns the router (calls can be chained).
+`router.match(method, path)` finds the route for a request.
+
+## Patterns
+
+- A pattern is a path made of segments, like `/users/:id/posts`. The root pattern is `/`.
+- A static segment matches exactly that text (case-sensitive).
+- `:name` matches any one non-empty segment and captures it as `params.name`.
+- `*name`, only as the LAST segment, matches the rest of the path (one or more segments) and captures it without
+  the leading slash: `/files/*path` matches `/files/a/b.txt` with `path` = `"a/b.txt"`. It does not match `/files`
+  or `/files/`.
+- Adding the same method and pattern twice throws an Error, and so does a `*name` that isn't the last segment.
+
+## Paths
+
+- The query string (from the first `?`) is ignored.
+- A trailing slash is ignored (`/users/` is `/users`), except for the root path `/`.
+- Each segment is percent-decoded on its own: `/users/a%20b` gives id `"a b"`, and `/users/a%2Fb` gives id `"a/b"`
+  (the encoded slash stays inside that one segment). A wildcard's value is its decoded segments joined with `/`.
+- A path with a segment that can't be decoded (like `%E0%A4%A`) gives the 400 result.
+
+## Precedence
+
+When several routes match, the most specific one wins, comparing the patterns segment by segment from the left: a
+static segment beats `:param`, which beats `*wildcard`. The order in which routes were added doesn't matter.
+Precedence only chooses among the routes for the request's method.
+
+## Results
+
+`match` returns one of:
+
+- `{ status: 200, handler, params }`: found. `params` is a plain object (`{}` when there are none).
+- `{ status: 405, allow }`: some route matches the path, but not for this method. `allow` lists the methods that
+  do match it: uppercase, sorted, each once, with `HEAD` included whenever `GET` is.
+- `{ status: 404 }`: no route matches the path.
+- `{ status: 400 }`: bad percent-encoding.
+
+Methods are case-insensitive (`get` is `GET`). A HEAD request uses the GET route when there is no HEAD route.
+
+## The app (lib/app.js)
+
+`app.handle(method, url)` returns `{ status, headers, body }`. `headers` is `{}` except for 405.
+
+- 200: `body` is the handler's return value for `params`, as a string. For a HEAD request the handler still runs
+  but `body` is `''`.
+- 404: body `'Not Found'`. 400: body `'Bad Request'`.
+- 405: body `'Method Not Allowed'` and `headers` is `{ allow: 'GET, HEAD, POST' }` (the allow list joined with
+  `', '`).
+==== file lib/router.js
+'use strict';
+
+/** A tiny router. docs/ROUTING.md has the rules it is meant to follow; only static paths work so far. */
+class Router {
+  constructor() {
+    this.routes = [];
+  }
+
+  add(method, pattern, handler) {
+    this.routes.push({ method: method.toUpperCase(), pattern, handler });
+    return this;
+  }
+
+  match(method, path) {
+    const wanted = method.toUpperCase();
+    for (const route of this.routes) {
+      if (route.method === wanted && route.pattern === path) return { handler: route.handler, params: {} };
+    }
+    return null;
+  }
+}
+
+module.exports = { Router };
+==== file lib/app.js
+'use strict';
+
+const { Router } = require('./router.js');
+
+/** The demo app: a tiny item store. handle(method, url) returns { status, headers, body }. */
+function createApp() {
+  const items = new Map([['1', 'apple'], ['2', 'pear']]);
+  const router = new Router()
+    .add('GET', '/', () => 'home')
+    .add('GET', '/items', () => [...items.values()].join(','))
+    .add('GET', '/items/:id', ({ id }) => items.get(id) ?? '(none)')
+    .add('POST', '/items', () => 'created')
+    .add('GET', '/static/*file', ({ file }) => `file:${file}`);
+
+  return {
+    router,
+    handle(method, url) {
+      const found = router.match(method, url);
+      if (!found) return { status: 404, headers: {}, body: 'Not Found' };
+      return { status: 200, headers: {}, body: String(found.handler(found.params)) };
+    },
+  };
+}
+
+module.exports = { createApp };
+==== file test/router.test.js
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { Router } = require('../lib/router.js');
+
+test('static routes', () => {
+  const r = new Router().add('GET', '/about', () => 'about');
+  assert.equal(r.match('GET', '/about').handler(), 'about');
+});
+==== file test/app.test.js
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createApp } = require('../lib/app.js');
+
+test('home, list and not found', () => {
+  const app = createApp();
+  assert.equal(app.handle('GET', '/').body, 'home');
+  assert.equal(app.handle('GET', '/items').body, 'apple,pear');
+  assert.equal(app.handle('GET', '/missing').status, 404);
+});
+==== hidden test_hidden_router.test.cjs
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { Router } = require('./lib/router.js');
+const { createApp } = require('./lib/app.js');
+
+const h = (name) => () => name;
+
+test('params and static segments', () => {
+  const r = new Router().add('GET', '/users/:id/posts', h('posts')).add('GET', '/about', h('about'));
+  const m = r.match('GET', '/users/42/posts');
+  assert.equal(m.status, 200);
+  assert.equal(m.handler(), 'posts');
+  assert.deepEqual(m.params, { id: '42' });
+  assert.deepEqual(r.match('GET', '/about').params, {});
+  assert.deepEqual(r.match('GET', '/users//posts'), { status: 404 });
+  assert.deepEqual(r.match('GET', '/About'), { status: 404 });
+});
+
+test('wildcards capture the rest of the path', () => {
+  const r = new Router().add('GET', '/files/*path', h('files'));
+  assert.deepEqual(r.match('GET', '/files/a/b.txt').params, { path: 'a/b.txt' });
+  assert.deepEqual(r.match('GET', '/files/x').params, { path: 'x' });
+  assert.deepEqual(r.match('GET', '/files'), { status: 404 });
+  assert.deepEqual(r.match('GET', '/files/'), { status: 404 });
+});
+
+test('precedence: static beats param beats wildcard, whatever the order', () => {
+  const r = new Router()
+    .add('GET', '/u/*rest', h('wild'))
+    .add('GET', '/u/:id', h('param'))
+    .add('GET', '/u/me', h('static'))
+    .add('GET', '/u/:id/edit', h('edit'))
+    .add('GET', '/u/me/*rest', h('me-wild'));
+  assert.equal(r.match('GET', '/u/me').handler(), 'static');
+  assert.equal(r.match('GET', '/u/7').handler(), 'param');
+  assert.equal(r.match('GET', '/u/7/edit').handler(), 'edit');
+  assert.equal(r.match('GET', '/u/me/edit').handler(), 'me-wild');
+  assert.equal(r.match('GET', '/u/7/x/y').handler(), 'wild');
+  const r2 = new Router().add('GET', '/a/:id', h('get-id')).add('POST', '/a/new', h('post-new'));
+  assert.equal(r2.match('GET', '/a/new').handler(), 'get-id');
+});
+
+test('query strings, trailing slashes and the root', () => {
+  const r = new Router().add('GET', '/', h('root')).add('GET', '/users', h('users'));
+  assert.equal(r.match('GET', '/users/?page=2').handler(), 'users');
+  assert.equal(r.match('GET', '/users?next=/x/y').handler(), 'users');
+  assert.equal(r.match('GET', '/').handler(), 'root');
+  assert.equal(r.match('GET', '/?a=1').handler(), 'root');
+});
+
+test('each segment is percent-decoded on its own', () => {
+  const r = new Router().add('GET', '/users/:id', h('user')).add('GET', '/f/*p', h('f'));
+  assert.deepEqual(r.match('GET', '/users/a%20b').params, { id: 'a b' });
+  assert.deepEqual(r.match('GET', '/users/a%2Fb').params, { id: 'a/b' });
+  assert.deepEqual(r.match('GET', '/f/a%20b/c').params, { p: 'a b/c' });
+  assert.deepEqual(r.match('GET', '/users/%E0%A4%A'), { status: 400 });
+});
+
+test('405 with an allow list; methods are case-insensitive; HEAD falls back to GET', () => {
+  const r = new Router()
+    .add('get', '/items', h('list'))
+    .add('POST', '/items', h('create'))
+    .add('DELETE', '/items/:id', h('del'));
+  assert.deepEqual(r.match('PUT', '/items'), { status: 405, allow: ['GET', 'HEAD', 'POST'] });
+  assert.equal(r.match('Get', '/items').handler(), 'list');
+  assert.equal(r.match('HEAD', '/items').handler(), 'list');
+  assert.deepEqual(r.match('GET', '/items/3'), { status: 405, allow: ['DELETE'] });
+  assert.deepEqual(r.match('GET', '/nothing'), { status: 404 });
+  const r2 = new Router().add('GET', '/x', h('get')).add('HEAD', '/x', h('head'));
+  assert.equal(r2.match('HEAD', '/x').handler(), 'head');
+  assert.deepEqual(r2.match('POST', '/x'), { status: 405, allow: ['GET', 'HEAD'] });
+});
+
+test('duplicate routes and misplaced wildcards throw', () => {
+  const r = new Router().add('GET', '/x/:id', h('a'));
+  assert.throws(() => r.add('get', '/x/:id', h('b')));
+  assert.throws(() => r.add('GET', '/y/*rest/z', h('c')));
+  r.add('POST', '/x/:id', h('ok'));
+});
+
+test('the app sends the right statuses, headers and bodies', () => {
+  const app = createApp();
+  assert.deepEqual(app.handle('GET', '/items/2'), { status: 200, headers: {}, body: 'pear' });
+  assert.deepEqual(app.handle('DELETE', '/items'),
+    { status: 405, headers: { allow: 'GET, HEAD, POST' }, body: 'Method Not Allowed' });
+  assert.deepEqual(app.handle('GET', '/nope'), { status: 404, headers: {}, body: 'Not Found' });
+  assert.deepEqual(app.handle('GET', '/items/%E0%A4%A'), { status: 400, headers: {}, body: 'Bad Request' });
+  assert.deepEqual(app.handle('HEAD', '/static/css/site.css'), { status: 200, headers: {}, body: '' });
+  assert.equal(app.handle('GET', '/static/css/site.css?v=3').body, 'file:css/site.css');
+});
+==== solution lib/router.js
+'use strict';
+
+/** A tiny router following docs/ROUTING.md. */
+const RANK = { static: 0, param: 1, wild: 2 };
+
+function splitPath(path) {
+  let p = path.split('?')[0];
+  if (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1);
+  if (p === '/' || p === '') return [];
+  return p.replace(/^\//, '').split('/');
+}
+
+function parsePattern(pattern) {
+  const parts = splitPath(pattern);
+  return parts.map((part, i) => {
+    if (part.startsWith(':')) return { kind: 'param', name: part.slice(1) };
+    if (part.startsWith('*')) {
+      if (i !== parts.length - 1) throw new Error(`${pattern}: a wildcard must be the last segment`);
+      return { kind: 'wild', name: part.slice(1) };
+    }
+    return { kind: 'static', value: part };
+  });
+}
+
+function matchParts(parts, segments) {
+  const params = {};
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part.kind === 'wild') {
+      if (i >= segments.length) return null;
+      params[part.name] = segments.slice(i).join('/');
+      return params;
+    }
+    if (i >= segments.length) return null;
+    if (part.kind === 'static') {
+      if (segments[i] !== part.value) return null;
+    } else {
+      if (segments[i] === '') return null;
+      params[part.name] = segments[i];
+    }
+  }
+  return parts.length === segments.length ? params : null;
+}
+
+function compareRanks(a, b) {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = i < a.length ? a[i] : -1;
+    const y = i < b.length ? b[i] : -1;
+    if (x !== y) return x - y;
+  }
+  return 0;
+}
+
+class Router {
+  constructor() {
+    this.routes = [];
+  }
+
+  add(method, pattern, handler) {
+    const m = method.toUpperCase();
+    const parts = parsePattern(pattern);
+    if (this.routes.some((r) => r.method === m && r.pattern === pattern)) {
+      throw new Error(`duplicate route: ${m} ${pattern}`);
+    }
+    this.routes.push({ method: m, pattern, parts, handler, rank: parts.map((p) => RANK[p.kind]) });
+    return this;
+  }
+
+  match(method, path) {
+    let segments;
+    try {
+      segments = splitPath(path).map((s) => decodeURIComponent(s));
+    } catch (err) {
+      return { status: 400 };
+    }
+    const matching = [];
+    for (const route of this.routes) {
+      const params = matchParts(route.parts, segments);
+      if (params) matching.push({ route, params });
+    }
+    if (matching.length === 0) return { status: 404 };
+    const best = (m) => matching.filter((x) => x.route.method === m)
+      .sort((a, b) => compareRanks(a.route.rank, b.route.rank))[0];
+    const wanted = method.toUpperCase();
+    let found = best(wanted);
+    if (!found && wanted === 'HEAD') found = best('GET');
+    if (found) return { status: 200, handler: found.route.handler, params: found.params };
+    const allow = new Set(matching.map((x) => x.route.method));
+    if (allow.has('GET')) allow.add('HEAD');
+    return { status: 405, allow: [...allow].sort() };
+  }
+}
+
+module.exports = { Router };
+==== solution lib/app.js
+'use strict';
+
+const { Router } = require('./router.js');
+
+/** The demo app: a tiny item store. handle(method, url) returns { status, headers, body }. */
+function createApp() {
+  const items = new Map([['1', 'apple'], ['2', 'pear']]);
+  const router = new Router()
+    .add('GET', '/', () => 'home')
+    .add('GET', '/items', () => [...items.values()].join(','))
+    .add('GET', '/items/:id', ({ id }) => items.get(id) ?? '(none)')
+    .add('POST', '/items', () => 'created')
+    .add('GET', '/static/*file', ({ file }) => `file:${file}`);
+
+  return {
+    router,
+    handle(method, url) {
+      const found = router.match(method, url);
+      if (found.status === 200) {
+        const body = String(found.handler(found.params));
+        return { status: 200, headers: {}, body: method.toUpperCase() === 'HEAD' ? '' : body };
+      }
+      if (found.status === 405) {
+        return { status: 405, headers: { allow: found.allow.join(', ') }, body: 'Method Not Allowed' };
+      }
+      return { status: found.status, headers: {}, body: found.status === 400 ? 'Bad Request' : 'Not Found' };
+    },
+  };
+}
+
+module.exports = { createApp };
+==== solution test/router.test.js
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { Router } = require('../lib/router.js');
+
+test('static routes', () => {
+  const r = new Router().add('GET', '/about', () => 'about');
+  assert.equal(r.match('GET', '/about').handler(), 'about');
+});
+
+test('params, wildcards and precedence', () => {
+  const r = new Router().add('GET', '/u/*rest', () => 'wild').add('GET', '/u/:id', () => 'param');
+  assert.deepEqual(r.match('GET', '/u/7').params, { id: '7' });
+  assert.deepEqual(r.match('GET', '/u/7/8').params, { rest: '7/8' });
+  assert.deepEqual(r.match('POST', '/u/7'), { status: 405, allow: ['GET', 'HEAD'] });
+});

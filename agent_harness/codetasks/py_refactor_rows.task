@@ -1,0 +1,132 @@
+name: py_refactor_rows
+split: dev
+lang: python
+kind: refactor
+protect: tests/test_sales.py
+==== prompt
+reports/sales.py parses CSV rows twice, in two slightly different copies. Refactor it: add reports/rows.py with a frozen dataclass Row(region: str, amount: float, day: str) and a function parse_row(line) that returns a Row for a data line (region stripped and lower-cased, amount as a float, day stripped) and None for a blank line or the header line. Make total_by_region and best_day use parse_row, so the row parsing lives only in rows.py. Behaviour must not change, and the existing tests must keep passing unchanged.
+==== file pyproject.toml
+[project]
+name = "reports"
+version = "0.1.0"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+==== file reports/__init__.py
+==== file reports/sales.py
+"""Sales reports from CSV lines: region,amount,day (day as YYYY-MM-DD)."""
+
+
+def total_by_region(lines):
+    totals = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("region,"):
+            continue
+        parts = line.split(",")
+        region = parts[0].strip().lower()
+        amount = float(parts[1])
+        totals[region] = totals.get(region, 0.0) + amount
+    return totals
+
+
+def best_day(lines):
+    by_day = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("region,"):
+            continue
+        parts = line.split(",")
+        amount = float(parts[1])
+        day = parts[2].strip()
+        by_day[day] = by_day.get(day, 0.0) + amount
+    return max(by_day, key=by_day.get) if by_day else None
+==== file tests/test_sales.py
+from reports.sales import best_day, total_by_region
+
+LINES = ["region,amount,day", "North,10,2024-01-01", "south,5.5,2024-01-02", "north, 2,2024-01-02", ""]
+
+
+def test_totals():
+    assert total_by_region(LINES) == {"north": 12.0, "south": 5.5}
+
+
+def test_best_day():
+    assert best_day(LINES) == "2024-01-01"
+==== hidden test_hidden_rows.py
+import dataclasses
+import inspect
+
+import reports.sales as sales
+from reports.rows import Row, parse_row
+
+LINES = ["region,amount,day", "North,10,2024-01-01", "south,5.5,2024-01-02", "north, 2,2024-01-02", "", "  "]
+
+
+def test_parse_row():
+    assert parse_row("North, 10.5 , 2024-03-01 ") == Row("north", 10.5, "2024-03-01")
+    assert parse_row("") is None and parse_row("   ") is None and parse_row("region,amount,day") is None
+
+
+def test_row_is_a_frozen_dataclass():
+    assert dataclasses.is_dataclass(Row)
+    row = Row("a", 1.0, "d")
+    try:
+        row.region = "b"
+    except dataclasses.FrozenInstanceError:
+        pass
+    else:
+        raise AssertionError("Row should be frozen")
+    assert [f.name for f in dataclasses.fields(Row)] == ["region", "amount", "day"]
+
+
+def test_behaviour_unchanged():
+    assert sales.total_by_region(LINES) == {"north": 12.0, "south": 5.5}
+    assert sales.best_day(LINES) == "2024-01-01"
+    assert sales.best_day(["region,amount,day"]) is None
+
+
+def test_parsing_lives_only_in_rows():
+    source = inspect.getsource(sales)
+    assert "split(" not in source and "float(" not in source
+    assert "parse_row" in source
+==== solution reports/rows.py
+"""One parsed row of a sales CSV."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Row:
+    region: str
+    amount: float
+    day: str
+
+
+def parse_row(line: str) -> Row | None:
+    """A Row for a data line; None for a blank line or the header."""
+    line = line.strip()
+    if not line or line.startswith("region,"):
+        return None
+    region, amount, day = line.split(",")[:3]
+    return Row(region.strip().lower(), float(amount), day.strip())
+==== solution reports/sales.py
+"""Sales reports from CSV lines: region,amount,day (day as YYYY-MM-DD)."""
+from reports.rows import parse_row
+
+
+def _rows(lines):
+    return [row for row in map(parse_row, lines) if row is not None]
+
+
+def total_by_region(lines):
+    totals = {}
+    for row in _rows(lines):
+        totals[row.region] = totals.get(row.region, 0.0) + row.amount
+    return totals
+
+
+def best_day(lines):
+    by_day = {}
+    for row in _rows(lines):
+        by_day[row.day] = by_day.get(row.day, 0.0) + row.amount
+    return max(by_day, key=by_day.get) if by_day else None
